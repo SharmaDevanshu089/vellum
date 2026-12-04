@@ -6,9 +6,16 @@ license.workspace = true
 authors.workspace = true
 
 [lib]
+name = "vellum_overlay_hook"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 vellum-ipc = { path = "../ipc-shared" }
-hudhook = { workspace = true }
-windows = { workspace = true }
+hudhook = { workspace = true, features = ["dx9", "dx11", "dx12", "opengl3", "inject"] }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
