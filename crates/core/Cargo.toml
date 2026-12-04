@@ -8,7 +8,31 @@ authors.workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
+serde_yaml = "0.9"
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time", "rt", "macros", "fs"] }
+windows = { workspace = true, features = [
+    "Media_Control",
+    "Foundation",
+    "Foundation_Collections",
+    "Storage_Streams",
+    "Win32_System_WinRT",
+] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+keyring = { version = "4.2.0", features = ["windows-native-keyring-store"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+kmeans_colors = "0.7.1"
+palette = "0.7.7"
+unicode-script = "0.5"
+lindera = { version = "7.3.0", features = ["embed-ipadic"] }
+wana_kana = "5.0.0"
+pinyin = "0.11.0"
+any_ascii = "0.3.3"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+url = "2.5"
+tracing = "0.1"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }

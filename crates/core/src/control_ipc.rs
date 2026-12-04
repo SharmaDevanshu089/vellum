@@ -2,10 +2,14 @@
 //! between the Tauri control/tray app and the Vellum background daemon.
 
 use std::io;
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::windows::named_pipe::{
+    ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
+};
 
 use crate::settings::{AllowlistEntry, VellumSettings};
 use crate::types::{AttentionReason, OverlaySnapshot, PlaybackSource};
@@ -136,6 +140,43 @@ where
     Ok(Some(value))
 }
 
+/// Creates a Win32 Named Pipe server instance for `pipe_name`.
+///
+/// Pass `first_instance = true` for the initial listener creation and `false`
+/// for subsequent instances in the accept loop.
+pub fn create_pipe_server(pipe_name: &str, first_instance: bool) -> io::Result<NamedPipeServer> {
+    let mut opts = ServerOptions::new();
+    opts.first_pipe_instance(first_instance);
+    opts.create(pipe_name)
+}
+
+/// Creates a Win32 Named Pipe server instance on [`CONTROL_PIPE_NAME`].
+pub fn create_default_pipe_server(first_instance: bool) -> io::Result<NamedPipeServer> {
+    create_pipe_server(CONTROL_PIPE_NAME, first_instance)
+}
+
+/// Connects to a Win32 Named Pipe server at `pipe_name`, retrying briefly if
+/// all pipe instances are busy (`ERROR_PIPE_BUSY` / win32 error 231).
+pub async fn connect_pipe_client(pipe_name: &str) -> io::Result<NamedPipeClient> {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let mut attempts = 0u32;
+    loop {
+        match ClientOptions::new().open(pipe_name) {
+            Ok(client) => return Ok(client),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 20 => {
+                attempts += 1;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Connects to [`CONTROL_PIPE_NAME`].
+pub async fn connect_default_pipe_client() -> io::Result<NamedPipeClient> {
+    connect_pipe_client(CONTROL_PIPE_NAME).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,5 +218,50 @@ mod tests {
         let mut cursor = std::io::Cursor::new(oversized_len.to_vec());
         let res: Result<Option<ControlCommand>, _> = read_frame(&mut cursor).await;
         assert!(matches!(res, Err(ControlIpcError::FrameTooLarge { .. })));
+    }
+
+    #[tokio::test]
+    async fn named_pipe_server_and_client_roundtrip() {
+        let pipe_name = format!(
+            r"\\.\pipe\vellum-control-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let mut server = create_pipe_server(&pipe_name, true).expect("create pipe server");
+        let pipe_name_client = pipe_name.clone();
+
+        let client_task = tokio::spawn(async move {
+            let mut client = connect_pipe_client(&pipe_name_client)
+                .await
+                .expect("connect pipe client");
+            write_frame(&mut client, &ControlCommand::RequestState)
+                .await
+                .expect("write cmd");
+            let evt: ControlEvent = read_frame(&mut client)
+                .await
+                .expect("read evt")
+                .expect("evt frame");
+            evt
+        });
+
+        server.connect().await.expect("accept client");
+        let cmd: ControlCommand = read_frame(&mut server)
+            .await
+            .expect("read cmd")
+            .expect("cmd frame");
+        assert_eq!(cmd, ControlCommand::RequestState);
+
+        let sent_evt = ControlEvent::Error {
+            message: "ok".to_string(),
+        };
+        write_frame(&mut server, &sent_evt)
+            .await
+            .expect("write evt");
+
+        let recv_evt = client_task.await.unwrap();
+        assert_eq!(recv_evt, sent_evt);
     }
 }
