@@ -101,6 +101,18 @@ impl OverlayWakeup {
         }
         self.wake();
     }
+
+    pub fn quit(&self) {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(HWND(self.hwnd_raw as *mut _)),
+                windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        self.wake();
+    }
 }
 
 /// Returns `true` if a fullscreen game or presentation is active so `--daemon`

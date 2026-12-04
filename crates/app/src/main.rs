@@ -25,7 +25,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, WM_QUIT,
+    FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
 };
 
 use ipc_pub::{run_control_pipe_server, PipeServerState, SharedMemoryPublisher};
@@ -278,9 +278,7 @@ fn run_daemon() {
                         &mut shm_pub,
                     );
                     if should_quit {
-                        unsafe {
-                            let _ = PostMessageW(None, WM_QUIT, Default::default(), Default::default());
-                        }
+                        wakeup.quit();
                         break;
                     }
                 }
@@ -297,6 +295,7 @@ fn run_daemon() {
                                 &mut shm_pub,
                             );
                             if should_quit {
+                                wakeup.quit();
                                 break;
                             }
                         }
