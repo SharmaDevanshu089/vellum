@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ipc-shared",
+    "crates/core",
+    "crates/overlay-hook",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["SharmaDevanshu089"]
+
+[workspace.dependencies]
+windows = "0.62.2"
+tokio = "1.54.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0"
+tauri = "2.13.0"
+tauri-build = "2.8.0"
+hudhook = "0.9.3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
