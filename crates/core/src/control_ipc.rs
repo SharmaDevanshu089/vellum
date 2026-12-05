@@ -30,6 +30,8 @@ pub enum ControlCommand {
     SwitchSource(PlaybackSource),
     StartSpotifyPkce,
     DisconnectSpotify,
+    SaveSpotifySpDc { sp_dc: String },
+    ClearSpotifySpDc,
     ToggleUnlock,
     SetUnlocked(bool),
     TogglePause,

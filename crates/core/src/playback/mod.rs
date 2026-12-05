@@ -46,6 +46,7 @@ pub struct PlaybackCoordinator {
     attention: Option<AttentionReason>,
     consecutive_429: u32,
     consecutive_errors: u32,
+    last_gsmtc_marker: Option<(u64, i64, bool)>,
 }
 
 impl PlaybackCoordinator {
@@ -62,6 +63,7 @@ impl PlaybackCoordinator {
             attention: None,
             consecutive_429: 0,
             consecutive_errors: 0,
+            last_gsmtc_marker: None,
         }
     }
 
@@ -93,7 +95,16 @@ impl PlaybackCoordinator {
                 if !self.fallback_active {
                     self.source_status = SourceStatus::Connected;
                 }
-                self.update_track_and_clock(s.track, s.position_ms, s.playing);
+                let marker = (s.raw_position_ms, s.last_updated_100ns, s.playing);
+                let same_track = self.current_track.as_ref().is_some_and(|prev| {
+                    prev.title == s.track.title && prev.artist == s.track.artist
+                });
+                if !same_track || self.last_gsmtc_marker != Some(marker) {
+                    self.last_gsmtc_marker = Some(marker);
+                    self.update_track_and_clock(s.track, s.position_ms, s.playing);
+                } else {
+                    self.current_track = Some(s.track);
+                }
                 self.thumbnail_bytes = s.thumbnail_bytes;
             }
             None => {
@@ -102,6 +113,7 @@ impl PlaybackCoordinator {
                 }
                 self.current_track = None;
                 self.thumbnail_bytes = None;
+                self.last_gsmtc_marker = None;
                 self.clock.set_playing(false);
             }
         }
@@ -265,6 +277,8 @@ mod tests {
             track: sample_track("Fallback Song"),
             playing: true,
             position_ms: 12_000,
+            raw_position_ms: 12_000,
+            last_updated_100ns: 1,
             thumbnail_bytes: None,
         }));
         assert_eq!(

@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { OverlaySnapshot, PlaybackSource, VellumSettings } from '../types';
-  import { closeToOverlay } from '../tauri';
+  import { closeToOverlay, sendCommand } from '../tauri';
 
   interface Props {
     settings: VellumSettings;
@@ -27,8 +27,23 @@
   const REDIRECT_URI = 'http://127.0.0.1:8888/callback';
 
   let clientIdInput = $state('');
+  let spDcInput = $state('');
+  let spDcSaved = $state(false);
   let copiedUri = $state(false);
   let pkcePending = $state(false);
+
+  async function saveSpDc() {
+    if (!spDcInput.trim()) return;
+    await sendCommand({ cmd: 'save_spotify_sp_dc', payload: { sp_dc: spDcInput.trim() } });
+    spDcSaved = true;
+    spDcInput = '';
+  }
+
+  async function clearSpDc() {
+    await sendCommand({ cmd: 'clear_spotify_sp_dc' });
+    spDcSaved = false;
+    spDcInput = '';
+  }
 
   $effect(() => {
     if (settings.spotify_client_id && !clientIdInput) {
@@ -204,6 +219,32 @@
             Disconnect
           </button>
         {/if}
+      </div>
+
+      <div class="client-id-box" style="margin-top: 14px;">
+        <label class="field-label" for="spotify-sp-dc">
+          Optional: Spotify <code>sp_dc</code> Cookie (Direct <code>color-lyrics</code> — Unofficial)
+        </label>
+        <div class="client-id-row">
+          <input
+            id="spotify-sp-dc"
+            type="password"
+            class="input-field mono"
+            placeholder={spDcSaved ? 'Saved in Windows Credential Manager' : 'Paste sp_dc cookie from open.spotify.com'}
+            bind:value={spDcInput}
+          />
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={!spDcInput.trim()}
+            onclick={saveSpDc}
+          >
+            Save Cookie
+          </button>
+          <button type="button" class="btn btn-sm" onclick={clearSpDc}>
+            Clear
+          </button>
+        </div>
       </div>
 
       {#if spotifyAuthUrl}

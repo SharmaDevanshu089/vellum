@@ -93,6 +93,7 @@ export interface VellumSettings {
   enable_depth_blur: boolean;
   enable_auto_fade: boolean;
   invert_backdrop: boolean;
+  enable_word_sync_providers: boolean;
   show_interlude_dots: boolean;
   spotify_client_id: string | null;
   hotkeys: HotkeyConfig;
@@ -108,6 +109,8 @@ export type ControlCommand =
   | { cmd: 'switch_source'; payload: PlaybackSource }
   | { cmd: 'start_spotify_pkce' }
   | { cmd: 'disconnect_spotify' }
+  | { cmd: 'save_spotify_sp_dc'; payload: { sp_dc: string } }
+  | { cmd: 'clear_spotify_sp_dc' }
   | { cmd: 'toggle_unlock' }
   | { cmd: 'set_unlocked'; payload: boolean }
   | { cmd: 'toggle_pause' }
@@ -159,6 +162,7 @@ export function defaultSettings(): VellumSettings {
     enable_depth_blur: true,
     enable_auto_fade: true,
     invert_backdrop: false,
+    enable_word_sync_providers: true,
     show_interlude_dots: true,
     spotify_client_id: null,
     hotkeys: {

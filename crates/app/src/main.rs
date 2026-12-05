@@ -21,8 +21,10 @@ use tokio::sync::{broadcast, mpsc};
 use vellum_core::control_ipc::{ControlCommand, ControlEvent, CONTROL_PIPE_NAME};
 use vellum_core::lyrics::cache::{CachedLyrics, LyricsCache};
 use vellum_core::lyrics::lrclib::{LrclibClient, LrclibFetchResult};
+use vellum_core::lyrics::netease::NeteaseClient;
+use vellum_core::lyrics::spotify_lyrics::{clear_sp_dc, save_sp_dc, SpotifyLyricsClient};
 use vellum_core::lyrics::word_timing::generate_word_timings;
-use vellum_core::lyrics::{active_line_index, track_key};
+use vellum_core::lyrics::{active_line_index, fetch_lyrics_with_providers, track_key};
 use vellum_core::palette::extract_palette_from_bytes;
 use vellum_core::playback::gsmtc::GsmtcWorker;
 use vellum_core::playback::spotify::{
@@ -351,6 +353,8 @@ fn run_daemon() {
         .ok()
         .map(|c| Arc::new(Mutex::new(c)));
     let lrclib_client = Arc::new(LrclibClient::new());
+    let netease_client = Arc::new(NeteaseClient::new());
+    let spotify_lyrics_client = Arc::new(SpotifyLyricsClient::new());
 
     // Start Named Pipe server
     rt.spawn(run_control_pipe_server(
@@ -647,6 +651,9 @@ fn run_daemon() {
                         if let (Some(key), Some(track)) = (new_key, pb.track.clone()) {
                             let cache_opt = lyrics_cache.clone();
                             let client = Arc::clone(&lrclib_client);
+                            let netease = Arc::clone(&netease_client);
+                            let sp_lyrics = Arc::clone(&spotify_lyrics_client);
+                            let use_word_providers = current_settings.enable_word_sync_providers;
                             let ltx = lyrics_tx.clone();
                             tokio::spawn(async move {
                                 let cached_res = cache_opt.as_ref().and_then(|c| {
@@ -660,7 +667,14 @@ fn run_daemon() {
                                 let res = if let Some(hit) = cached_res {
                                     hit
                                 } else {
-                                    let fetched = client.fetch_lyrics(&key, &track).await;
+                                    let fetched = fetch_lyrics_with_providers(
+                                        &client,
+                                        &netease,
+                                        &sp_lyrics,
+                                        &track,
+                                        use_word_providers,
+                                    )
+                                    .await;
                                     if let Some(c) = &cache_opt {
                                         if let Ok(guard) = c.lock() {
                                             match &fetched {
@@ -1062,6 +1076,12 @@ fn handle_control_command(
                 guard.snapshot.source = PlaybackSource::Gsmtc;
                 let _ = settings.save_default();
                 broadcast_settings = true;
+            }
+            ControlCommand::SaveSpotifySpDc { sp_dc } => {
+                let _ = save_sp_dc(&sp_dc);
+            }
+            ControlCommand::ClearSpotifySpDc => {
+                clear_sp_dc();
             }
             ControlCommand::InjectHook { process_name, .. } => {
                 let allowed = settings

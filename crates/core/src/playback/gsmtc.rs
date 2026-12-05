@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch;
 use windows::Media::Control::{
@@ -27,6 +27,8 @@ pub struct GsmtcSample {
     pub track: TrackMetadata,
     pub playing: bool,
     pub position_ms: u64,
+    pub raw_position_ms: u64,
+    pub last_updated_100ns: i64,
     pub thumbnail_bytes: Option<Vec<u8>>,
 }
 
@@ -80,6 +82,52 @@ impl Drop for GsmtcWorker {
     }
 }
 
+const WINDOWS_TO_UNIX_EPOCH_100NS: i64 = 116_444_736_000_000_000;
+
+/// Adjusts a sparse GSMTC `Position()` snapshot using `LastUpdatedTime()`
+/// (`100 ns` ticks since 1601-01-01 UTC) when playback is active.
+pub(crate) fn adjust_position_with_last_updated(
+    pos_ms: u64,
+    duration_ms: u64,
+    playing: bool,
+    last_updated_100ns: i64,
+    now_unix_100ns: i64,
+) -> u64 {
+    if !playing || last_updated_100ns <= 0 {
+        return pos_ms;
+    }
+    let now_win_100ns = now_unix_100ns.saturating_add(WINDOWS_TO_UNIX_EPOCH_100NS);
+    let elapsed_ms = timespan_to_ms(now_win_100ns.saturating_sub(last_updated_100ns));
+    let adjusted = pos_ms.saturating_add(elapsed_ms);
+    if duration_ms > 0 {
+        adjusted.min(duration_ms)
+    } else {
+        adjusted
+    }
+}
+
+fn now_unix_100ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_nanos() / 100) as i64)
+        .unwrap_or(0)
+}
+
+fn samples_match_timeline(a: &Option<GsmtcSample>, b: &Option<GsmtcSample>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.app_id == y.app_id
+                && x.track == y.track
+                && x.playing == y.playing
+                && x.raw_position_ms == y.raw_position_ms
+                && x.last_updated_100ns == y.last_updated_100ns
+                && x.thumbnail_bytes == y.thumbnail_bytes
+        }
+        _ => false,
+    }
+}
+
 /// Converts a WinRT `TimeSpan` (100-nanosecond ticks) to non-negative milliseconds.
 pub(crate) fn timespan_to_ms(ticks: i64) -> u64 {
     if ticks <= 0 {
@@ -122,7 +170,7 @@ fn run_worker_loop(
         }
 
         let _ = tx.send_if_modified(|current| {
-            if *current != sample {
+            if !samples_match_timeline(current, &sample) {
                 *current = sample;
                 true
             } else {
@@ -221,17 +269,29 @@ fn read_session_sample(
         .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
         .unwrap_or(false);
 
-    let (duration_ms, position_ms) = match session.GetTimelineProperties() {
-        Ok(timeline) => {
-            let start = timeline.StartTime().map(|t| t.Duration).unwrap_or(0);
-            let end = timeline.EndTime().map(|t| t.Duration).unwrap_or(0);
-            let pos = timeline.Position().map(|t| t.Duration).unwrap_or(0);
-            let dur = timespan_to_ms(end.saturating_sub(start));
-            let pos_ms = timespan_to_ms(pos.saturating_sub(start));
-            (dur, pos_ms)
-        }
-        Err(_) => (0, 0),
-    };
+    let (duration_ms, position_ms, raw_position_ms, last_updated_100ns) =
+        match session.GetTimelineProperties() {
+            Ok(timeline) => {
+                let start = timeline.StartTime().map(|t| t.Duration).unwrap_or(0);
+                let end = timeline.EndTime().map(|t| t.Duration).unwrap_or(0);
+                let pos = timeline.Position().map(|t| t.Duration).unwrap_or(0);
+                let last_updated = timeline
+                    .LastUpdatedTime()
+                    .map(|dt| dt.UniversalTime)
+                    .unwrap_or(0);
+                let dur = timespan_to_ms(end.saturating_sub(start));
+                let raw_pos_ms = timespan_to_ms(pos.saturating_sub(start));
+                let adj_pos_ms = adjust_position_with_last_updated(
+                    raw_pos_ms,
+                    dur,
+                    playing,
+                    last_updated,
+                    now_unix_100ns(),
+                );
+                (dur, adj_pos_ms, raw_pos_ms, last_updated)
+            }
+            Err(_) => (0, 0, 0, 0),
+        };
 
     let track_key = format!("{app_id}|{title}|{artist}|{}", album.as_deref().unwrap_or(""));
     if *last_track_key != track_key {
@@ -251,6 +311,8 @@ fn read_session_sample(
         },
         playing,
         position_ms,
+        raw_position_ms,
+        last_updated_100ns,
         thumbnail_bytes: cached_thumb.clone(),
     })
 }
@@ -293,5 +355,27 @@ mod tests {
         assert!(is_spotify_app_id("Spotify.exe"));
         assert!(is_spotify_app_id("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"));
         assert!(!is_spotify_app_id("msedge.exe"));
+    }
+
+    #[test]
+    fn adjust_position_accounts_for_last_updated_and_clamps() {
+        let now_unix_100ns = 1_700_000_000_i64 * 10_000_000;
+        let last_updated_100ns =
+            (now_unix_100ns + WINDOWS_TO_UNIX_EPOCH_100NS) - (12_500 * 10_000);
+        // Playing adds 12.5s elapsed
+        assert_eq!(
+            adjust_position_with_last_updated(10_000, 180_000, true, last_updated_100ns, now_unix_100ns),
+            22_500
+        );
+        // Clamps to duration
+        assert_eq!(
+            adjust_position_with_last_updated(175_000, 180_000, true, last_updated_100ns, now_unix_100ns),
+            180_000
+        );
+        // Paused does not extrapolate
+        assert_eq!(
+            adjust_position_with_last_updated(10_000, 180_000, false, last_updated_100ns, now_unix_100ns),
+            10_000
+        );
     }
 }

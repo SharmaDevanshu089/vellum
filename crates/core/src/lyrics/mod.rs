@@ -3,13 +3,17 @@
 
 pub mod cache;
 pub mod lrclib;
+pub mod netease;
 pub mod parser;
+pub mod spotify_lyrics;
 pub mod word_timing;
 
 use crate::types::{LyricsPayload, TrackMetadata};
 
 use self::cache::{CachedLyrics, LyricsCache};
 use self::lrclib::{LrclibClient, LrclibFetchResult};
+use self::netease::NeteaseClient;
+use self::spotify_lyrics::SpotifyLyricsClient;
 
 /// Builds a stable normalized cache key for a track.
 pub fn track_key(track: &TrackMetadata) -> String {
@@ -50,6 +54,45 @@ pub async fn fetch_or_load_lyrics(
         }
     }
     fetched
+}
+
+/// Multi-provider lyric fetcher:
+/// 1. Opt-in Spotify `color-lyrics` (when `sp_dc` + `track_id` are present)
+/// 2. LRCLIB (YAML word-sync -> Enhanced/Standard LRC)
+/// 3. NetEase YRC word-sync upgrade when LRCLIB lacks word-level timestamps
+pub async fn fetch_lyrics_with_providers(
+    lrclib: &LrclibClient,
+    netease: &NeteaseClient,
+    spotify_lyrics: &SpotifyLyricsClient,
+    track: &TrackMetadata,
+    enable_word_sync_providers: bool,
+) -> LrclibFetchResult {
+    let key = track_key(track);
+
+    if let (Some(tid), Some(sp_dc)) = (track.track_id.as_deref(), spotify_lyrics::load_sp_dc()) {
+        if let Some(payload) = spotify_lyrics.fetch_color_lyrics(&key, tid, &sp_dc).await {
+            return LrclibFetchResult::Found(payload);
+        }
+    }
+
+    let lrclib_res = lrclib.fetch_lyrics(&key, track).await;
+    if !enable_word_sync_providers {
+        return lrclib_res;
+    }
+
+    let needs_word_upgrade = match &lrclib_res {
+        LrclibFetchResult::Found(p) => !p.lines.iter().any(|l| !l.words.is_empty()),
+        LrclibFetchResult::NotFound => true,
+        LrclibFetchResult::TransientError(_) => false,
+    };
+
+    if needs_word_upgrade {
+        if let Some(yrc_payload) = netease.fetch_word_synced(&key, track).await {
+            return LrclibFetchResult::Found(yrc_payload);
+        }
+    }
+
+    lrclib_res
 }
 
 /// Finds the active lyric line index for `position_ms` (already adjusted by

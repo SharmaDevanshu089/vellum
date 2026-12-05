@@ -292,6 +292,27 @@
   <section class="glass-card switches-card">
     <label class="switch-row">
       <div>
+        <strong>True Word-Sync Providers (NetEase YRC)</strong>
+        <span>Fetch real per-word timestamps when LRCLIB only has line-level LRC</span>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={settings.enable_word_sync_providers}
+        aria-label="True Word-Sync Providers"
+        class="switch {settings.enable_word_sync_providers ? 'checked' : ''}"
+        onclick={() =>
+          onUpdateSettings({
+            ...settings,
+            enable_word_sync_providers: !settings.enable_word_sync_providers,
+          })}
+      >
+        <span class="switch-thumb"></span>
+      </button>
+    </label>
+
+    <label class="switch-row">
+      <div>
         <strong>Album-Adaptive Colors</strong>
         <span>Shift overlay colors dynamically from album art (off = clean neutral)</span>
       </div>
