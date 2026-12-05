@@ -73,6 +73,11 @@
     const val = parseFloat((e.currentTarget as HTMLInputElement).value);
     onUpdateSettings({ ...settings, word_scale_factor: val });
   }
+
+  function handleShadowInput(e: Event) {
+    const val = parseFloat((e.currentTarget as HTMLInputElement).value);
+    onUpdateSettings({ ...settings, shadow_intensity: val });
+  }
 </script>
 
 <div class="visuals-wrap">
@@ -263,9 +268,48 @@
         class="vellum-slider"
       />
     </div>
+
+    <div class="slider-row">
+      <div class="slider-head">
+        <div>
+          <strong>Shadow &amp; Glow Intensity</strong>
+          <span>Keep low for crisp text without heavy blur haze</span>
+        </div>
+        <span class="mono-pill">{Math.round(settings.shadow_intensity * 100)}%</span>
+      </div>
+      <input
+        type="range"
+        min="0"
+        max="1"
+        step="0.05"
+        value={settings.shadow_intensity}
+        oninput={handleShadowInput}
+        class="vellum-slider"
+      />
+    </div>
   </section>
 
   <section class="glass-card switches-card">
+    <label class="switch-row">
+      <div>
+        <strong>Album-Adaptive Colors</strong>
+        <span>Shift overlay colors dynamically from album art (off = clean neutral)</span>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={settings.enable_adaptive_colors}
+        aria-label="Album-Adaptive Colors"
+        class="switch {settings.enable_adaptive_colors ? 'checked' : ''}"
+        onclick={() =>
+          onUpdateSettings({
+            ...settings,
+            enable_adaptive_colors: !settings.enable_adaptive_colors,
+          })}
+      >
+        <span class="switch-thumb"></span>
+      </button>
+    </label>
     <label class="switch-row">
       <div>
         <strong>Current Word Scale Pop</strong>
@@ -297,6 +341,24 @@
         class="switch {settings.enable_word_borders ? 'checked' : ''}"
         onclick={() =>
           onUpdateSettings({ ...settings, enable_word_borders: !settings.enable_word_borders })}
+      >
+        <span class="switch-thumb"></span>
+      </button>
+    </label>
+
+    <label class="switch-row">
+      <div>
+        <strong>Invert Backdrop Colors (Mode B)</strong>
+        <span>Minecraft-style 1 - background color inversion in OpenGL hooks (high-contrast monochrome in DirectX)</span>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={settings.invert_backdrop}
+        aria-label="Invert Backdrop Colors (Mode B)"
+        class="switch {settings.invert_backdrop ? 'checked' : ''}"
+        onclick={() =>
+          onUpdateSettings({ ...settings, invert_backdrop: !settings.invert_backdrop })}
       >
         <span class="switch-thumb"></span>
       </button>

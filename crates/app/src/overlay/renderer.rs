@@ -2,7 +2,7 @@
 //! Layout B (Borderless HUD), depth-of-field Gaussian blur, per-word karaoke
 //! gradient sweep, interlude breathing dots, and unlock-mode mini-toolbar.
 
-use vellum_core::types::{LayoutMode, OverlaySnapshot};
+use vellum_core::types::{LayoutMode, OverlaySnapshot, PaletteColors};
 use vellum_ipc::ActiveWord;
 use windows::core::{Interface, Result};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -103,6 +103,8 @@ pub struct RenderFrameInput<'a> {
     pub word_scale_factor: f32,
     pub enable_word_borders: bool,
     pub enable_card_border: bool,
+    pub enable_adaptive_colors: bool,
+    pub shadow_intensity: f32,
     pub enable_line_animations: bool,
     pub enable_depth_blur: bool,
     pub enable_auto_fade: bool,
@@ -201,7 +203,12 @@ impl OverlayRenderer {
     pub fn render_frame(&mut self, input: &RenderFrameInput<'_>, dt_secs: f32) -> Result<bool> {
         let snap = input.snapshot;
         self.anim_time_secs += dt_secs;
-        self.palette_fade.set_target(snap.palette);
+        let target_palette = if input.enable_adaptive_colors {
+            snap.palette
+        } else {
+            PaletteColors::default()
+        };
+        self.palette_fade.set_target(target_palette);
         let palette_anim = self.palette_fade.update(dt_secs);
 
         // Track pause/instrumental auto-fade (>3000ms)
@@ -377,8 +384,16 @@ impl OverlayRenderer {
                     }
 
                     if is_active {
-                        if snap.layout_mode == LayoutMode::BorderlessHud {
-                            self.draw_with_shadow(&scratch, &layout, pad_x, y, line_alpha, &palette.stops[4])?;
+                        if snap.layout_mode == LayoutMode::BorderlessHud && input.shadow_intensity > 0.01 {
+                            self.draw_with_shadow(
+                                &scratch,
+                                &layout,
+                                pad_x,
+                                y,
+                                line_alpha,
+                                &palette.stops[4],
+                                input.shadow_intensity,
+                            )?;
                         }
                         if input.enable_word_karaoke && !input.active_words.is_empty() {
                             self.draw_active_karaoke_line(
@@ -533,6 +548,7 @@ impl OverlayRenderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_with_shadow(
         &self,
         scratch: &ID2D1Bitmap1,
@@ -541,7 +557,12 @@ impl OverlayRenderer {
         y: f32,
         alpha: f32,
         accent: &[f32; 4],
+        shadow_intensity: f32,
     ) -> Result<()> {
+        let s = shadow_intensity.clamp(0.0, 1.0);
+        if s <= 0.01 {
+            return Ok(());
+        }
         let Some(main_target) = &self.gpu.d2d_target else {
             return Ok(());
         };
@@ -570,35 +591,35 @@ impl OverlayRenderer {
             );
             self.gpu.d2d_context.SetTarget(main_target);
 
-            // Soft dark luminance shadow
+            // Crisp dark luminance shadow scaled by shadow_intensity
             let dark_shadow = self.gpu.configure_shadow(
                 scratch,
-                6.0,
+                1.5 + 4.5 * s,
                 D2D1_COLOR_F {
                     r: 0.0,
                     g: 0.0,
                     b: 0.0,
-                    a: 0.85 * alpha,
+                    a: 0.85 * s * alpha,
                 },
             )?;
             let dark_img = dark_shadow.GetOutput()?;
             self.gpu.d2d_context.DrawImage(
                 &dark_img,
-                Some(&Vector2::new(0.0, 2.0)),
+                Some(&Vector2::new(0.0, 1.0 + s)),
                 None,
                 Default::default(),
                 Default::default(),
             );
 
-            // Ambient accent glow
+            // Subtle ambient accent glow scaled by shadow_intensity
             let ambient = self.gpu.configure_shadow(
                 scratch,
-                14.0,
+                2.0 + 10.0 * s,
                 D2D1_COLOR_F {
                     r: accent[0],
                     g: accent[1],
                     b: accent[2],
-                    a: 0.35 * alpha,
+                    a: 0.28 * s * alpha,
                 },
             )?;
             let amb_img = ambient.GetOutput()?;
@@ -639,27 +660,6 @@ impl OverlayRenderer {
         let base_brush: ID2D1SolidColorBrush =
             unsafe { self.gpu.d2d_context.CreateSolidColorBrush(&base_col, None)? };
         let base_brush_iface: ID2D1Brush = base_brush.cast()?;
-        if enable_word_borders {
-            let outline_col = D2D1_COLOR_F {
-                r: 0.03,
-                g: 0.04,
-                b: 0.07,
-                a: (0.55 * alpha).clamp(0.0, 1.0),
-            };
-            let outline_brush: ID2D1SolidColorBrush =
-                unsafe { self.gpu.d2d_context.CreateSolidColorBrush(&outline_col, None)? };
-            let outline_iface: ID2D1Brush = outline_brush.cast()?;
-            for (ox, oy) in [(-1.1, 0.0), (1.1, 0.0), (0.0, -1.1), (0.0, 1.1)] {
-                unsafe {
-                    self.gpu.d2d_context.DrawTextLayout(
-                        Vector2::new(x + ox, y + oy),
-                        layout,
-                        &outline_iface,
-                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                    );
-                }
-            }
-        }
         unsafe {
             self.gpu.d2d_context.DrawTextLayout(
                 Vector2::new(x, y),
@@ -766,8 +766,9 @@ impl OverlayRenderer {
                 };
                 let grad_iface: ID2D1Brush = grad_brush.cast()?;
 
-                let word_scale = if enable_word_scale && p > 0.005 && p < 0.995 {
-                    let env = (p * std::f32::consts::PI).sin().clamp(0.0, 1.0).powf(0.55);
+                let is_current_word = p > 0.005 && p < 0.995;
+                let word_scale = if enable_word_scale && is_current_word {
+                    let env = (p * std::f32::consts::PI).sin().clamp(0.0, 1.0).powf(0.45);
                     1.0 + (word_scale_factor.clamp(1.0, 1.5) - 1.0) * env
                 } else {
                     1.0
@@ -790,17 +791,17 @@ impl OverlayRenderer {
                     self.gpu
                         .d2d_context
                         .PushAxisAlignedClip(&clip_rect, Default::default());
-                    if enable_word_borders {
+                    if enable_word_borders && is_current_word {
                         let border_col = D2D1_COLOR_F {
-                            r: 0.03,
-                            g: 0.04,
-                            b: 0.07,
-                            a: (0.92 * alpha).clamp(0.0, 1.0),
+                            r: 0.02,
+                            g: 0.03,
+                            b: 0.05,
+                            a: (0.94 * alpha).clamp(0.0, 1.0),
                         };
                         let border_brush: ID2D1SolidColorBrush =
                             self.gpu.d2d_context.CreateSolidColorBrush(&border_col, None)?;
                         let border_iface: ID2D1Brush = border_brush.cast()?;
-                        for (ox, oy) in [(-1.35, 0.0), (1.35, 0.0), (0.0, -1.35), (0.0, 1.35)] {
+                        for (ox, oy) in [(-0.9, 0.0), (0.9, 0.0), (0.0, -0.9), (0.0, 0.9)] {
                             self.gpu.d2d_context.DrawTextLayout(
                                 Vector2::new(x + ox, y + oy),
                                 layout,

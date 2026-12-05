@@ -87,9 +87,12 @@ export interface VellumSettings {
   word_scale_factor: number;
   enable_word_borders: boolean;
   enable_card_border: boolean;
+  enable_adaptive_colors: boolean;
+  shadow_intensity: number;
   enable_line_animations: boolean;
   enable_depth_blur: boolean;
   enable_auto_fade: boolean;
+  invert_backdrop: boolean;
   show_interlude_dots: boolean;
   spotify_client_id: string | null;
   hotkeys: HotkeyConfig;
@@ -149,9 +152,12 @@ export function defaultSettings(): VellumSettings {
     word_scale_factor: 1.25,
     enable_word_borders: true,
     enable_card_border: true,
+    enable_adaptive_colors: false,
+    shadow_intensity: 0.25,
     enable_line_animations: true,
     enable_depth_blur: true,
     enable_auto_fade: true,
+    invert_backdrop: false,
     show_interlude_dots: true,
     spotify_client_id: null,
     hotkeys: {

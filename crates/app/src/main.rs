@@ -243,6 +243,8 @@ fn run_daemon() {
         word_scale_factor: settings.word_scale_factor,
         enable_word_borders: settings.enable_word_borders,
         enable_card_border: settings.enable_card_border,
+        enable_adaptive_colors: settings.enable_adaptive_colors,
+        shadow_intensity: settings.shadow_intensity,
         enable_line_animations: settings.enable_line_animations,
         enable_depth_blur: settings.enable_depth_blur,
         enable_auto_fade: settings.enable_auto_fade,
@@ -820,6 +822,8 @@ fn handle_control_command(
                 guard.word_scale_factor = settings.word_scale_factor;
                 guard.enable_word_borders = settings.enable_word_borders;
                 guard.enable_card_border = settings.enable_card_border;
+                guard.enable_adaptive_colors = settings.enable_adaptive_colors;
+                guard.shadow_intensity = settings.shadow_intensity;
                 guard.enable_line_animations = settings.enable_line_animations;
                 guard.enable_depth_blur = settings.enable_depth_blur;
                 guard.enable_auto_fade = settings.enable_auto_fade;
