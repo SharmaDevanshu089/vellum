@@ -361,9 +361,31 @@ impl OverlayRenderer {
                         font_size,
                         is_active,
                         max_w,
-                        76.0 * ui_scale,
+                        84.0 * ui_scale,
                         centered,
                     )?;
+                    if is_active
+                        && input.enable_word_karaoke
+                        && input.enable_word_scale
+                        && !input.active_words.is_empty()
+                    {
+                        for word in input.active_words {
+                            let p = word.progress.clamp(0.0, 1.0);
+                            if p > 0.005 && p < 0.995 {
+                                let env = (p * std::f32::consts::PI).sin().clamp(0.0, 1.0).powf(0.30);
+                                let word_scale =
+                                    1.0 + (input.word_scale_factor.clamp(1.0, 1.5) - 1.0) * env;
+                                TypographyEngine::apply_active_word_scale(
+                                    &layout,
+                                    text,
+                                    word.byte_start as usize,
+                                    word.byte_len as usize,
+                                    font_size,
+                                    word_scale,
+                                );
+                            }
+                        }
+                    }
                     let y = slot.y_offset.value;
                     let blur = if input.enable_depth_blur {
                         slot.blur_sigma.value
@@ -407,8 +429,6 @@ impl OverlayRenderer {
                                 &palette.stops[2],
                                 &palette.stops[4],
                                 scale_xf,
-                                input.enable_word_scale,
-                                input.word_scale_factor,
                                 input.enable_word_borders,
                             )?;
                         } else {
@@ -651,8 +671,6 @@ impl OverlayRenderer {
         lit_rgba: &[f32; 4],
         accent_rgba: &[f32; 4],
         line_xf: Matrix3x2,
-        enable_word_scale: bool,
-        word_scale_factor: f32,
         enable_word_borders: bool,
     ) -> Result<()> {
         // Base un-swept line at dimmer opacity
@@ -772,18 +790,7 @@ impl OverlayRenderer {
                 let grad_iface: ID2D1Brush = grad_brush.cast()?;
 
                 let is_current_word = p > 0.005 && p < 0.995;
-                let word_scale = if enable_word_scale && is_current_word {
-                    let env = (p * std::f32::consts::PI).sin().clamp(0.0, 1.0).powf(0.30);
-                    1.0 + (word_scale_factor.clamp(1.0, 1.5) - 1.0) * env
-                } else {
-                    1.0
-                };
-                let center = Vector2::new(hb.left + hb.width * 0.5, hb.top + hb.height * 0.5);
-                let local_xf = mul_matrix3x2(
-                    Matrix3x2::scale_around(word_scale, word_scale, center),
-                    Matrix3x2::translation(0.0, lift_y),
-                );
-                let word_xf = mul_matrix3x2(local_xf, line_xf);
+                let word_xf = mul_matrix3x2(Matrix3x2::translation(0.0, lift_y), line_xf);
 
                 let clip_rect = D2D_RECT_F {
                     left: hb.left - 1.5,
