@@ -129,6 +129,7 @@ pub struct OverlayRenderer {
     // Slots: 0 = prev, 1 = active, 2 = next1, 3 = next2
     slots: [LineSpringState; 4],
     last_active_key: Option<String>,
+    word_scales: Vec<f32>,
     anim_time_secs: f32,
     paused_ms: u64,
     auto_fade: f32,
@@ -151,6 +152,7 @@ impl OverlayRenderer {
             palette_fade: PaletteCrossfade::default(),
             slots,
             last_active_key: None,
+            word_scales: Vec::new(),
             anim_time_secs: 0.0,
             paused_ms: 0,
             auto_fade: 1.0,
@@ -240,6 +242,7 @@ impl OverlayRenderer {
 
         if snap.active_line != self.last_active_key {
             self.last_active_key = snap.active_line.clone();
+            self.word_scales.clear();
             if input.enable_line_animations {
                 let slide = 28.0 * ui_scale;
                 self.slots[0].kick_transition(slide, 1.02, 0.72);
@@ -262,6 +265,34 @@ impl OverlayRenderer {
         for slot in &mut self.slots {
             if slot.step(if input.enable_line_animations { dt_secs } else { 1.0 }) {
                 springs_anim = true;
+            }
+        }
+
+        // Smoothly crossfade word scales so as one word shrinks, the next grows
+        // at the same rate, keeping total line width steady.
+        let word_count = input.active_words.len();
+        if self.word_scales.len() != word_count {
+            self.word_scales.resize(word_count, 1.0);
+        }
+        let lerp_alpha = (1.0 - (-16.0 * dt_secs).exp()).clamp(0.0, 1.0);
+        let mut word_scale_anim = false;
+        for (i, word) in input.active_words.iter().enumerate() {
+            let p = word.progress.clamp(0.0, 1.0);
+            let target = if input.enable_word_karaoke
+                && input.enable_word_scale
+                && p > 0.005
+                && p < 0.995
+            {
+                input.word_scale_factor.clamp(1.0, 1.5)
+            } else {
+                1.0
+            };
+            let cur = &mut self.word_scales[i];
+            *cur += (target - *cur) * lerp_alpha;
+            if (*cur - target).abs() > 0.002 {
+                word_scale_anim = true;
+            } else {
+                *cur = target;
             }
         }
 
@@ -369,12 +400,9 @@ impl OverlayRenderer {
                         && input.enable_word_scale
                         && !input.active_words.is_empty()
                     {
-                        for word in input.active_words {
-                            let p = word.progress.clamp(0.0, 1.0);
-                            if p > 0.005 && p < 0.995 {
-                                let env = (p * std::f32::consts::PI).sin().clamp(0.0, 1.0).powf(0.30);
-                                let word_scale =
-                                    1.0 + (input.word_scale_factor.clamp(1.0, 1.5) - 1.0) * env;
+                        for (i, word) in input.active_words.iter().enumerate() {
+                            let word_scale = self.word_scales.get(i).copied().unwrap_or(1.0);
+                            if word_scale > 1.002 {
                                 TypographyEngine::apply_active_word_scale(
                                     &layout,
                                     text,
@@ -524,6 +552,7 @@ impl OverlayRenderer {
         present_res?;
 
         let is_animating = springs_anim
+            || word_scale_anim
             || palette_anim
             || fade_anim
             || snap.interlude_active

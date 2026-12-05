@@ -8,7 +8,7 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextLayout1, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_EXTRA_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_HIT_TEST_METRICS,
+    DWRITE_HIT_TEST_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_WRAP,
 };
@@ -258,6 +258,11 @@ impl TypographyEngine {
             })?;
             fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
             fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            fmt.SetLineSpacing(
+                DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                font_size * 1.38,
+                font_size * 1.06,
+            )?;
         }
         Ok(fmt)
     }
@@ -353,7 +358,7 @@ impl TypographyEngine {
 
         // Expand flanking whitespace font size proportionally to word_scale
         // so the enlarged word gets clean breathing room on both sides.
-        let space_size = base_font_size * (1.0 + (word_scale - 1.0) * 1.6);
+        let space_size = base_font_size * (1.0 + (word_scale - 1.0) * 0.75);
         if byte_start > 0 {
             if let Some(prev_ch) = full_text[..byte_start].chars().next_back() {
                 if prev_ch.is_whitespace() {
