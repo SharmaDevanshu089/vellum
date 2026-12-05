@@ -27,6 +27,7 @@ use super::typography::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolbarAction {
     ToggleLayout,
+    CycleSize,
     OffsetEarlier,
     OffsetLater,
     CycleOpacity,
@@ -51,18 +52,20 @@ impl ToolbarButton {
 }
 
 /// Computes clickable mini-toolbar button rectangles in DIPs for Unlock mode.
-pub fn mini_toolbar_buttons(width: f32, _height: f32) -> [ToolbarButton; 6] {
+pub fn mini_toolbar_buttons(width: f32, _height: f32) -> [ToolbarButton; 7] {
     let labels = [
         (ToolbarAction::ToggleLayout, "Layout"),
+        (ToolbarAction::CycleSize, "Size"),
         (ToolbarAction::OffsetEarlier, "-50ms"),
         (ToolbarAction::OffsetLater, "+50ms"),
         (ToolbarAction::CycleOpacity, "Opacity"),
-        (ToolbarAction::OpenCompanion, "Companion"),
+        (ToolbarAction::OpenCompanion, "Settings"),
         (ToolbarAction::LockOverlay, "Lock"),
     ];
-    let btn_w = 68.0_f32;
+    let gap = 5.0_f32;
+    let avail = (width - 24.0).max(210.0);
+    let btn_w = ((avail - gap * (labels.len() as f32 - 1.0)) / (labels.len() as f32)).clamp(42.0, 66.0);
     let btn_h = 24.0_f32;
-    let gap = 6.0_f32;
     let total_w = (labels.len() as f32) * btn_w + ((labels.len() - 1) as f32) * gap;
     let start_x = ((width - total_w) * 0.5).max(12.0);
     let top = 10.0_f32;
@@ -74,7 +77,7 @@ pub fn mini_toolbar_buttons(width: f32, _height: f32) -> [ToolbarButton; 6] {
         top: 0.0,
         right: 0.0,
         bottom: 0.0,
-    }; 6];
+    }; 7];
 
     for (i, (action, label)) in labels.iter().enumerate() {
         let left = start_x + (i as f32) * (btn_w + gap);
@@ -197,14 +200,35 @@ impl OverlayRenderer {
         };
         let fade_anim = (self.auto_fade - prev_fade).abs() > 0.0001;
 
-        // Trigger 30ms staggered cascade when active lyric line changes
+        let dip_w = (self.gpu.width as f32) * 96.0 / self.gpu.dpi.max(96.0);
+        let dip_h = (self.gpu.height as f32) * 96.0 / self.gpu.dpi.max(96.0);
+        let ui_scale = (dip_h / 260.0)
+            .clamp(0.76, 1.85)
+            .min((dip_w / 460.0).clamp(0.76, 1.85));
+
+        // Trigger 30ms staggered upward glide cascade when active lyric line changes
+        let base_y = if snap.unlocked { 44.0 } else { 22.0 * ui_scale };
+        let y_prev = base_y;
+        let y_active = base_y + 38.0 * ui_scale;
+        let y_next1 = base_y + 104.0 * ui_scale;
+        let y_next2 = base_y + 144.0 * ui_scale;
+
         if snap.active_line != self.last_active_key {
             self.last_active_key = snap.active_line.clone();
-            let base_y = if snap.unlocked { 46.0 } else { 24.0 };
-            self.slots[0].set_slot_target(-1, base_y, 0);
-            self.slots[1].set_slot_target(0, base_y + 38.0, 1);
-            self.slots[2].set_slot_target(1, base_y + 104.0, 2);
-            self.slots[3].set_slot_target(2, base_y + 144.0, 3);
+            let slide = 28.0 * ui_scale;
+            self.slots[0].kick_transition(slide, 1.02, 0.72);
+            self.slots[1].kick_transition(slide, 0.90, 0.55);
+            self.slots[2].kick_transition(slide * 1.15, 0.88, 0.30);
+            self.slots[3].kick_transition(slide * 1.25, 0.86, 0.08);
+            self.slots[0].set_slot_target(-1, y_prev, 0);
+            self.slots[1].set_slot_target(0, y_active, 1);
+            self.slots[2].set_slot_target(1, y_next1, 2);
+            self.slots[3].set_slot_target(2, y_next2, 3);
+        } else {
+            self.slots[0].y_offset.set_target(y_prev);
+            self.slots[1].y_offset.set_target(y_active);
+            self.slots[2].y_offset.set_target(y_next1);
+            self.slots[3].y_offset.set_target(y_next2);
         }
 
         let mut springs_anim = false;
@@ -219,9 +243,6 @@ impl OverlayRenderer {
         } else {
             (snap.overall_opacity * self.auto_fade).clamp(0.0, 1.0)
         };
-
-        let dip_w = (self.gpu.width as f32) * 96.0 / self.gpu.dpi.max(96.0);
-        let dip_h = (self.gpu.height as f32) * 96.0 / self.gpu.dpi.max(96.0);
         let palette = *self.palette_fade.current();
 
         // Pass 1: Background (Layout A HLSL liquid mesh vs Layout B transparent)
@@ -246,9 +267,36 @@ impl OverlayRenderer {
         self.gpu.begin_d2d();
 
         if effective_opacity > 0.005 {
+            if snap.layout_mode == LayoutMode::FrostedMeshCard && !snap.unlocked {
+                let rim_col = D2D1_COLOR_F {
+                    r: (palette.stops[4][0] * 0.45 + 0.55).clamp(0.0, 1.0),
+                    g: (palette.stops[4][1] * 0.45 + 0.55).clamp(0.0, 1.0),
+                    b: (palette.stops[4][2] * 0.45 + 0.55).clamp(0.0, 1.0),
+                    a: (0.24 * effective_opacity).clamp(0.0, 1.0),
+                };
+                let rim_brush: ID2D1SolidColorBrush =
+                    unsafe { self.gpu.d2d_context.CreateSolidColorBrush(&rim_col, None)? };
+                let rim_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 1.0,
+                        top: 1.0,
+                        right: dip_w - 1.0,
+                        bottom: dip_h - 1.0,
+                    },
+                    radiusX: 21.5,
+                    radiusY: 21.5,
+                };
+                unsafe {
+                    self.gpu
+                        .d2d_context
+                        .DrawRoundedRectangle(&rim_rr, &rim_brush, 1.25, None);
+                }
+            }
+
             let centered = snap.layout_mode == LayoutMode::BorderlessHud;
-            let pad_x = 28.0_f32;
+            let pad_x = 28.0_f32 * ui_scale.clamp(0.85, 1.4);
             let max_w = (dip_w - pad_x * 2.0).max(80.0);
+            let anchor_x = if centered { dip_w * 0.5 } else { pad_x };
 
             if snap.interlude_active && input.show_interlude_dots {
                 self.draw_interlude_dots(dip_w, dip_h * 0.5, effective_opacity, &palette.stops[4])?;
@@ -272,17 +320,30 @@ impl OverlayRenderer {
                     if line_alpha <= 0.01 {
                         continue;
                     }
-                    let font_size = if is_active { 24.0 } else { 16.5 };
+                    let font_size = if is_active {
+                        24.0 * ui_scale
+                    } else {
+                        16.5 * ui_scale
+                    };
                     let layout = self.typo.create_lyric_layout(
                         text,
                         font_size,
                         is_active,
                         max_w,
-                        72.0,
+                        76.0 * ui_scale,
                         centered,
                     )?;
                     let y = slot.y_offset.value;
                     let blur = slot.blur_sigma.value;
+                    let line_scale = slot.scale.value.clamp(0.75, 1.15);
+                    let scale_xf = Matrix3x2::scale_around(
+                        line_scale,
+                        line_scale,
+                        Vector2::new(anchor_x, y + 14.0 * ui_scale),
+                    );
+                    unsafe {
+                        self.gpu.d2d_context.SetTransform(&scale_xf);
+                    }
 
                     if is_active {
                         if snap.layout_mode == LayoutMode::BorderlessHud {
@@ -325,7 +386,7 @@ impl OverlayRenderer {
                                     let active_h = TypographyEngine::measure_height(&layout);
                                     let rom_layout = self.typo.create_romanized_layout(
                                         rom,
-                                        13.0,
+                                        13.0 * ui_scale,
                                         max_w,
                                         centered,
                                     )?;
@@ -341,7 +402,7 @@ impl OverlayRenderer {
                                     let rom_base: ID2D1Brush = rom_brush.cast()?;
                                     unsafe {
                                         self.gpu.d2d_context.DrawTextLayout(
-                                            Vector2::new(pad_x, y + active_h + 2.0),
+                                            Vector2::new(pad_x, y + active_h + 2.0 * ui_scale),
                                             &rom_layout,
                                             &rom_base,
                                             D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
@@ -372,6 +433,10 @@ impl OverlayRenderer {
                                 );
                             }
                         }
+                    }
+
+                    unsafe {
+                        self.gpu.d2d_context.SetTransform(&Matrix3x2::identity());
                     }
                 }
             }
@@ -725,24 +790,22 @@ impl OverlayRenderer {
                 .DrawRoundedRectangle(&frame_rr, &border_brush, 2.0, None);
         }
 
-        // Corner resize grips
-        let grip = 8.0_f32;
-        let corners = [
-            (4.0, 4.0),
-            (dip_w - 4.0 - grip, 4.0),
-            (4.0, dip_h - 4.0 - grip),
-            (dip_w - 4.0 - grip, dip_h - 4.0 - grip),
+        // Corner & edge resize grips (8-direction visual indicators)
+        let grip = 10.0_f32;
+        let handles = [
+            D2D_RECT_F { left: 4.0, top: 4.0, right: 4.0 + grip, bottom: 4.0 + grip },
+            D2D_RECT_F { left: dip_w - 4.0 - grip, top: 4.0, right: dip_w - 4.0, bottom: 4.0 + grip },
+            D2D_RECT_F { left: 4.0, top: dip_h - 4.0 - grip, right: 4.0 + grip, bottom: dip_h - 4.0 },
+            D2D_RECT_F { left: dip_w - 4.0 - grip, top: dip_h - 4.0 - grip, right: dip_w - 4.0, bottom: dip_h - 4.0 },
+            D2D_RECT_F { left: 3.0, top: dip_h * 0.5 - 14.0, right: 6.5, bottom: dip_h * 0.5 + 14.0 },
+            D2D_RECT_F { left: dip_w - 6.5, top: dip_h * 0.5 - 14.0, right: dip_w - 3.0, bottom: dip_h * 0.5 + 14.0 },
+            D2D_RECT_F { left: dip_w * 0.5 - 18.0, top: dip_h - 6.5, right: dip_w * 0.5 + 18.0, bottom: dip_h - 3.0 },
         ];
-        for (gx, gy) in corners {
+        for rect in handles {
             let rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: gx,
-                    top: gy,
-                    right: gx + grip,
-                    bottom: gy + grip,
-                },
-                radiusX: 2.0,
-                radiusY: 2.0,
+                rect,
+                radiusX: 2.5,
+                radiusY: 2.5,
             };
             unsafe {
                 self.gpu.d2d_context.FillRoundedRectangle(&rr, &border_brush);

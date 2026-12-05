@@ -423,6 +423,38 @@ fn run_daemon() {
                                 &mut shm_pub,
                             );
                         }
+                        OverlayUiEvent::CycleSize => {
+                            let mut bounds = current_settings
+                                .monitor_bounds
+                                .get("primary")
+                                .cloned()
+                                .unwrap_or_default();
+                            let (nw, nh) = if bounds.width < 510 {
+                                (560, 260)
+                            } else if bounds.width < 660 {
+                                (720, 340)
+                            } else {
+                                (460, 210)
+                            };
+                            bounds.width = nw;
+                            bounds.height = nh;
+                            current_settings
+                                .monitor_bounds
+                                .insert(bounds.monitor_id.clone(), bounds);
+                            let _ = handle_control_command(
+                                ControlCommand::ApplySettings(current_settings.clone()),
+                                &mut current_settings,
+                                &mut coordinator,
+                                &mut spotify_client,
+                                &cred_store,
+                                &pkce_tx,
+                                &shared_clone,
+                                &pipe_clone,
+                                &event_tx_clone,
+                                &wakeup,
+                                &mut shm_pub,
+                            );
+                        }
                         OverlayUiEvent::ToggleRenderMode => {
                             current_settings.render_mode = match current_settings.render_mode {
                                 RenderMode::Compositor => RenderMode::DllHook,
@@ -753,6 +785,8 @@ fn handle_control_command(
             ControlCommand::ApplySettings(new_settings) => {
                 let source_changed = new_settings.playback_source != settings.playback_source;
                 let client_id_changed = new_settings.spotify_client_id != settings.spotify_client_id;
+                let bounds_changed =
+                    new_settings.monitor_bounds.get("primary") != settings.monitor_bounds.get("primary");
                 *settings = new_settings;
                 let _ = settings.save_default();
                 if source_changed {
@@ -762,6 +796,11 @@ fn handle_control_command(
                     spotify_client.set_client_id(
                         settings.spotify_client_id.clone().unwrap_or_default(),
                     );
+                }
+                if bounds_changed {
+                    if let Some(bounds) = settings.monitor_bounds.get("primary") {
+                        wakeup.apply_bounds(bounds);
+                    }
                 }
                 guard.snapshot.layout_mode = settings.layout_mode;
                 guard.snapshot.render_mode = settings.render_mode;

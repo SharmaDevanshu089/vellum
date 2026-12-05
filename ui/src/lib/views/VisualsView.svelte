@@ -32,6 +32,42 @@
     const val = parseInt((e.currentTarget as HTMLInputElement).value, 10);
     onSetOffset(val);
   }
+
+  const primaryBounds = $derived(
+    settings.monitor_bounds['primary'] ?? {
+      monitor_id: 'primary',
+      x: 120,
+      y: 120,
+      width: 560,
+      height: 260,
+    },
+  );
+
+  function setOverlaySize(width: number, height: number) {
+    const nextBounds = {
+      ...primaryBounds,
+      monitor_id: 'primary',
+      width,
+      height,
+    };
+    onUpdateSettings({
+      ...settings,
+      monitor_bounds: {
+        ...settings.monitor_bounds,
+        primary: nextBounds,
+      },
+    });
+  }
+
+  function handleWidthInput(e: Event) {
+    const width = parseInt((e.currentTarget as HTMLInputElement).value, 10);
+    setOverlaySize(width, primaryBounds.height);
+  }
+
+  function handleHeightInput(e: Event) {
+    const height = parseInt((e.currentTarget as HTMLInputElement).value, 10);
+    setOverlaySize(primaryBounds.width, height);
+  }
 </script>
 
 <div class="visuals-wrap">
@@ -130,6 +166,76 @@
         step="25"
         value={settings.lyric_offset_ms}
         oninput={handleOffsetInput}
+        class="vellum-slider"
+      />
+    </div>
+  </section>
+
+  <section class="glass-card sliders-card">
+    <div class="slider-head">
+      <div>
+        <strong>Overlay Size &amp; Typography Scale</strong>
+        <span>Typography scales proportionally; drag corners or edges while unlocked</span>
+      </div>
+      <div class="offset-actions">
+        <button
+          type="button"
+          class="btn btn-sm"
+          onclick={() => setOverlaySize(460, 210)}
+        >
+          Compact
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          onclick={() => setOverlaySize(560, 260)}
+        >
+          Balanced
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          onclick={() => setOverlaySize(720, 340)}
+        >
+          Theater
+        </button>
+      </div>
+    </div>
+
+    <div class="slider-row">
+      <div class="slider-head">
+        <div>
+          <strong>Width</strong>
+          <span>Horizontal card span</span>
+        </div>
+        <span class="mono-pill">{primaryBounds.width} px</span>
+      </div>
+      <input
+        type="range"
+        min="340"
+        max="1100"
+        step="10"
+        value={primaryBounds.width}
+        oninput={handleWidthInput}
+        class="vellum-slider"
+      />
+    </div>
+
+    <div class="slider-row">
+      <div class="slider-head">
+        <div>
+          <strong>Height</strong>
+          <span>Vertical card height &amp; lyric scale</span>
+        </div>
+        <span class="mono-pill">{primaryBounds.height} px</span>
+      </div>
+      <input
+        type="range"
+        min="160"
+        max="560"
+        step="10"
+        value={primaryBounds.height}
+        oninput={handleHeightInput}
         class="vellum-slider"
       />
     </div>

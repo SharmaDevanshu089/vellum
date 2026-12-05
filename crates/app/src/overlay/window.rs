@@ -30,8 +30,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
     GetWindowLongPtrW, GetWindowLongW, GetWindowRect, PeekMessageW, PostQuitMessage,
     RegisterClassW, SetWindowLongPtrW, SetWindowLongW,
-    SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTTOPLEFT, HTTOPRIGHT, HWND_TOPMOST, MA_NOACTIVATE, MSG,
+    SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, HWND_TOPMOST, MA_NOACTIVATE, MSG,
     MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_APP,
     WM_DESTROY, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_HOTKEY, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
@@ -57,6 +58,7 @@ pub enum OverlayUiEvent {
     Command(ControlCommand),
     OpenCompanion { route: Option<String>, reason: Option<String> },
     ToggleLayout,
+    CycleSize,
     ToggleRenderMode,
     SetOpacity(u8),
     CycleOpacity,
@@ -109,6 +111,21 @@ impl OverlayWakeup {
                 windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
                 WPARAM(0),
                 LPARAM(0),
+            );
+        }
+        self.wake();
+    }
+
+    pub fn apply_bounds(&self, bounds: &MonitorBounds) {
+        unsafe {
+            let _ = SetWindowPos(
+                HWND(self.hwnd_raw as *mut _),
+                Some(HWND_TOPMOST),
+                bounds.x,
+                bounds.y,
+                bounds.width.max(260) as i32,
+                bounds.height.max(140) as i32,
+                SWP_NOACTIVATE | SWP_NOZORDER,
             );
         }
         self.wake();
@@ -395,19 +412,32 @@ unsafe extern "system" fn wnd_proc(
             let _ = GetClientRect(hwnd, &mut rc);
             let w = rc.right - rc.left;
             let h = rc.bottom - rc.top;
-            let grip = 14;
+            let corner = 16;
+            let edge = 9;
 
-            if pt.x < grip && pt.y < grip {
+            if pt.x < corner && pt.y < corner {
                 return LRESULT(HTTOPLEFT as isize);
             }
-            if pt.x > w - grip && pt.y < grip {
+            if pt.x > w - corner && pt.y < corner {
                 return LRESULT(HTTOPRIGHT as isize);
             }
-            if pt.x < grip && pt.y > h - grip {
+            if pt.x < corner && pt.y > h - corner {
                 return LRESULT(HTBOTTOMLEFT as isize);
             }
-            if pt.x > w - grip && pt.y > h - grip {
+            if pt.x > w - corner && pt.y > h - corner {
                 return LRESULT(HTBOTTOMRIGHT as isize);
+            }
+            if pt.x < edge {
+                return LRESULT(HTLEFT as isize);
+            }
+            if pt.x > w - edge {
+                return LRESULT(HTRIGHT as isize);
+            }
+            if pt.y < edge {
+                return LRESULT(HTTOP as isize);
+            }
+            if pt.y > h - edge {
+                return LRESULT(HTBOTTOM as isize);
             }
 
             let dip_x = (pt.x as f32) * 96.0 / state.dpi;
@@ -435,6 +465,7 @@ unsafe extern "system" fn wnd_proc(
                 if btn.contains(dip_x, dip_y) {
                     let evt = match btn.action {
                         ToolbarAction::ToggleLayout => OverlayUiEvent::ToggleLayout,
+                        ToolbarAction::CycleSize => OverlayUiEvent::CycleSize,
                         ToolbarAction::OffsetEarlier => {
                             OverlayUiEvent::Command(ControlCommand::AdjustOffset { delta_ms: -50 })
                         }

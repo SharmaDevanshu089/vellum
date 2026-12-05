@@ -105,12 +105,20 @@ impl LineSpringState {
     /// Sets targets for `slot_delta` with a 30ms-per-step staggered cascade delay.
     pub fn set_slot_target(&mut self, slot_delta: i32, y_target: f32, cascade_index: usize) {
         let (blur, op) = depth_falloff(slot_delta);
-        let scale = if slot_delta == 0 { 1.0 } else { 0.94 };
+        let scale = if slot_delta == 0 { 1.0 } else { 0.92 };
         self.y_offset.set_target(y_target);
         self.scale.set_target(scale);
         self.opacity.set_target(op);
         self.blur_sigma.set_target(blur);
         self.delay_remaining_secs = (cascade_index as f32) * 0.030;
+    }
+
+    /// Kicks a smooth upward glide and scale/opacity transition when the active
+    /// lyric line advances.
+    pub fn kick_transition(&mut self, dy: f32, start_scale: f32, start_opacity: f32) {
+        self.y_offset.value += dy;
+        self.scale.value = start_scale;
+        self.opacity.value = start_opacity;
     }
 
     pub fn step(&mut self, dt_secs: f32) -> bool {
