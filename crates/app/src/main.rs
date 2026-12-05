@@ -239,6 +239,13 @@ fn run_daemon() {
         active_words: Vec::new(),
         show_interlude_dots: settings.show_interlude_dots,
         enable_word_karaoke: settings.enable_word_karaoke,
+        enable_word_scale: settings.enable_word_scale,
+        word_scale_factor: settings.word_scale_factor,
+        enable_word_borders: settings.enable_word_borders,
+        enable_card_border: settings.enable_card_border,
+        enable_line_animations: settings.enable_line_animations,
+        enable_depth_blur: settings.enable_depth_blur,
+        enable_auto_fade: settings.enable_auto_fade,
         enable_romanization: settings.enable_romanization,
         pending_balloon: None,
     }));
@@ -809,6 +816,13 @@ fn handle_control_command(
                 guard.snapshot.source = settings.playback_source;
                 guard.show_interlude_dots = settings.show_interlude_dots;
                 guard.enable_word_karaoke = settings.enable_word_karaoke;
+                guard.enable_word_scale = settings.enable_word_scale;
+                guard.word_scale_factor = settings.word_scale_factor;
+                guard.enable_word_borders = settings.enable_word_borders;
+                guard.enable_card_border = settings.enable_card_border;
+                guard.enable_line_animations = settings.enable_line_animations;
+                guard.enable_depth_blur = settings.enable_depth_blur;
+                guard.enable_auto_fade = settings.enable_auto_fade;
                 guard.enable_romanization = settings.enable_romanization;
                 broadcast_settings = true;
             }

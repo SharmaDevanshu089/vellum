@@ -99,7 +99,25 @@ pub struct RenderFrameInput<'a> {
     pub active_words: &'a [ActiveWord],
     pub show_interlude_dots: bool,
     pub enable_word_karaoke: bool,
+    pub enable_word_scale: bool,
+    pub word_scale_factor: f32,
+    pub enable_word_borders: bool,
+    pub enable_card_border: bool,
+    pub enable_line_animations: bool,
+    pub enable_depth_blur: bool,
+    pub enable_auto_fade: bool,
     pub enable_romanization: bool,
+}
+
+fn mul_matrix3x2(a: Matrix3x2, b: Matrix3x2) -> Matrix3x2 {
+    Matrix3x2 {
+        M11: a.M11 * b.M11 + a.M12 * b.M21,
+        M12: a.M11 * b.M12 + a.M12 * b.M22,
+        M21: a.M21 * b.M11 + a.M22 * b.M21,
+        M22: a.M21 * b.M12 + a.M22 * b.M22,
+        M31: a.M31 * b.M11 + a.M32 * b.M21 + b.M31,
+        M32: a.M31 * b.M12 + a.M32 * b.M22 + b.M32,
+    }
 }
 
 pub struct OverlayRenderer {
@@ -193,7 +211,7 @@ impl OverlayRenderer {
             self.paused_ms = 0;
         }
         let prev_fade = self.auto_fade;
-        self.auto_fade = if snap.unlocked {
+        self.auto_fade = if snap.unlocked || !input.enable_auto_fade {
             1.0
         } else {
             compute_auto_fade(self.paused_ms, dt_secs, self.auto_fade)
@@ -215,11 +233,13 @@ impl OverlayRenderer {
 
         if snap.active_line != self.last_active_key {
             self.last_active_key = snap.active_line.clone();
-            let slide = 28.0 * ui_scale;
-            self.slots[0].kick_transition(slide, 1.02, 0.72);
-            self.slots[1].kick_transition(slide, 0.90, 0.55);
-            self.slots[2].kick_transition(slide * 1.15, 0.88, 0.30);
-            self.slots[3].kick_transition(slide * 1.25, 0.86, 0.08);
+            if input.enable_line_animations {
+                let slide = 28.0 * ui_scale;
+                self.slots[0].kick_transition(slide, 1.02, 0.72);
+                self.slots[1].kick_transition(slide, 0.90, 0.55);
+                self.slots[2].kick_transition(slide * 1.15, 0.88, 0.30);
+                self.slots[3].kick_transition(slide * 1.25, 0.86, 0.08);
+            }
             self.slots[0].set_slot_target(-1, y_prev, 0);
             self.slots[1].set_slot_target(0, y_active, 1);
             self.slots[2].set_slot_target(1, y_next1, 2);
@@ -233,7 +253,7 @@ impl OverlayRenderer {
 
         let mut springs_anim = false;
         for slot in &mut self.slots {
-            if slot.step(dt_secs) {
+            if slot.step(if input.enable_line_animations { dt_secs } else { 1.0 }) {
                 springs_anim = true;
             }
         }
@@ -267,7 +287,10 @@ impl OverlayRenderer {
         self.gpu.begin_d2d();
 
         if effective_opacity > 0.005 {
-            if snap.layout_mode == LayoutMode::FrostedMeshCard && !snap.unlocked {
+            if snap.layout_mode == LayoutMode::FrostedMeshCard
+                && !snap.unlocked
+                && input.enable_card_border
+            {
                 let rim_col = D2D1_COLOR_F {
                     r: (palette.stops[4][0] * 0.45 + 0.55).clamp(0.0, 1.0),
                     g: (palette.stops[4][1] * 0.45 + 0.55).clamp(0.0, 1.0),
@@ -334,8 +357,16 @@ impl OverlayRenderer {
                         centered,
                     )?;
                     let y = slot.y_offset.value;
-                    let blur = slot.blur_sigma.value;
-                    let line_scale = slot.scale.value.clamp(0.75, 1.15);
+                    let blur = if input.enable_depth_blur {
+                        slot.blur_sigma.value
+                    } else {
+                        0.0
+                    };
+                    let line_scale = if input.enable_line_animations {
+                        slot.scale.value.clamp(0.75, 1.15)
+                    } else {
+                        1.0
+                    };
                     let scale_xf = Matrix3x2::scale_around(
                         line_scale,
                         line_scale,
@@ -359,6 +390,10 @@ impl OverlayRenderer {
                                 input.active_words,
                                 &palette.stops[2],
                                 &palette.stops[4],
+                                scale_xf,
+                                input.enable_word_scale,
+                                input.word_scale_factor,
+                                input.enable_word_borders,
                             )?;
                         } else {
                             let color = D2D1_COLOR_F {
@@ -589,6 +624,10 @@ impl OverlayRenderer {
         words: &[ActiveWord],
         lit_rgba: &[f32; 4],
         accent_rgba: &[f32; 4],
+        line_xf: Matrix3x2,
+        enable_word_scale: bool,
+        word_scale_factor: f32,
+        enable_word_borders: bool,
     ) -> Result<()> {
         // Base un-swept line at dimmer opacity
         let base_col = D2D1_COLOR_F {
@@ -600,6 +639,27 @@ impl OverlayRenderer {
         let base_brush: ID2D1SolidColorBrush =
             unsafe { self.gpu.d2d_context.CreateSolidColorBrush(&base_col, None)? };
         let base_brush_iface: ID2D1Brush = base_brush.cast()?;
+        if enable_word_borders {
+            let outline_col = D2D1_COLOR_F {
+                r: 0.03,
+                g: 0.04,
+                b: 0.07,
+                a: (0.55 * alpha).clamp(0.0, 1.0),
+            };
+            let outline_brush: ID2D1SolidColorBrush =
+                unsafe { self.gpu.d2d_context.CreateSolidColorBrush(&outline_col, None)? };
+            let outline_iface: ID2D1Brush = outline_brush.cast()?;
+            for (ox, oy) in [(-1.1, 0.0), (1.1, 0.0), (0.0, -1.1), (0.0, 1.1)] {
+                unsafe {
+                    self.gpu.d2d_context.DrawTextLayout(
+                        Vector2::new(x + ox, y + oy),
+                        layout,
+                        &outline_iface,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    );
+                }
+            }
+        }
         unsafe {
             self.gpu.d2d_context.DrawTextLayout(
                 Vector2::new(x, y),
@@ -706,27 +766,57 @@ impl OverlayRenderer {
                 };
                 let grad_iface: ID2D1Brush = grad_brush.cast()?;
 
+                let word_scale = if enable_word_scale && p > 0.005 && p < 0.995 {
+                    let env = (p * std::f32::consts::PI).sin().clamp(0.0, 1.0).powf(0.55);
+                    1.0 + (word_scale_factor.clamp(1.0, 1.5) - 1.0) * env
+                } else {
+                    1.0
+                };
+                let center = Vector2::new(hb.left + hb.width * 0.5, hb.top + hb.height * 0.5);
+                let local_xf = mul_matrix3x2(
+                    Matrix3x2::scale_around(word_scale, word_scale, center),
+                    Matrix3x2::translation(0.0, lift_y),
+                );
+                let word_xf = mul_matrix3x2(local_xf, line_xf);
+
                 let clip_rect = D2D_RECT_F {
-                    left: hb.left - 1.0,
-                    top: hb.top + lift_y - 2.0,
-                    right: hb.left + hb.width + 1.0,
-                    bottom: hb.top + hb.height + lift_y + 2.0,
+                    left: hb.left - 1.5,
+                    top: hb.top - 2.0,
+                    right: hb.left + hb.width + 1.5,
+                    bottom: hb.top + hb.height + 2.0,
                 };
                 unsafe {
+                    self.gpu.d2d_context.SetTransform(&word_xf);
                     self.gpu
                         .d2d_context
                         .PushAxisAlignedClip(&clip_rect, Default::default());
-                    self.gpu
-                        .d2d_context
-                        .SetTransform(&Matrix3x2::translation(0.0, lift_y));
+                    if enable_word_borders {
+                        let border_col = D2D1_COLOR_F {
+                            r: 0.03,
+                            g: 0.04,
+                            b: 0.07,
+                            a: (0.92 * alpha).clamp(0.0, 1.0),
+                        };
+                        let border_brush: ID2D1SolidColorBrush =
+                            self.gpu.d2d_context.CreateSolidColorBrush(&border_col, None)?;
+                        let border_iface: ID2D1Brush = border_brush.cast()?;
+                        for (ox, oy) in [(-1.35, 0.0), (1.35, 0.0), (0.0, -1.35), (0.0, 1.35)] {
+                            self.gpu.d2d_context.DrawTextLayout(
+                                Vector2::new(x + ox, y + oy),
+                                layout,
+                                &border_iface,
+                                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                            );
+                        }
+                    }
                     self.gpu.d2d_context.DrawTextLayout(
                         Vector2::new(x, y),
                         layout,
                         &grad_iface,
                         D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                     );
-                    self.gpu.d2d_context.SetTransform(&Matrix3x2::identity());
                     self.gpu.d2d_context.PopAxisAlignedClip();
+                    self.gpu.d2d_context.SetTransform(&line_xf);
                 }
             }
         }

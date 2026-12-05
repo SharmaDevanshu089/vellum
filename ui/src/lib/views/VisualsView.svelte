@@ -68,6 +68,11 @@
     const height = parseInt((e.currentTarget as HTMLInputElement).value, 10);
     setOverlaySize(primaryBounds.width, height);
   }
+
+  function handleWordScaleInput(e: Event) {
+    const val = parseFloat((e.currentTarget as HTMLInputElement).value);
+    onUpdateSettings({ ...settings, word_scale_factor: val });
+  }
 </script>
 
 <div class="visuals-wrap">
@@ -239,9 +244,139 @@
         class="vellum-slider"
       />
     </div>
+    <div class="slider-row">
+      <div class="slider-head">
+        <div>
+          <strong>Current Word Scale Pop</strong>
+          <span>Enlarges the currently sung word smoothly ({settings.word_scale_factor.toFixed(2)}×)</span>
+        </div>
+        <span class="mono-pill">{settings.word_scale_factor.toFixed(2)}×</span>
+      </div>
+      <input
+        type="range"
+        min="1.0"
+        max="1.45"
+        step="0.05"
+        value={settings.word_scale_factor}
+        oninput={handleWordScaleInput}
+        disabled={!settings.enable_word_scale}
+        class="vellum-slider"
+      />
+    </div>
   </section>
 
   <section class="glass-card switches-card">
+    <label class="switch-row">
+      <div>
+        <strong>Current Word Scale Pop</strong>
+        <span>Scale up the active word to {settings.word_scale_factor.toFixed(2)}× as it is sung</span>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={settings.enable_word_scale}
+        aria-label="Current Word Scale Pop"
+        class="switch {settings.enable_word_scale ? 'checked' : ''}"
+        onclick={() =>
+          onUpdateSettings({ ...settings, enable_word_scale: !settings.enable_word_scale })}
+      >
+        <span class="switch-thumb"></span>
+      </button>
+    </label>
+
+    <label class="switch-row">
+      <div>
+        <strong>Word Contrast Borders</strong>
+        <span>Crisp dark outline around active words for maximum readability</span>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={settings.enable_word_borders}
+        aria-label="Word Contrast Borders"
+        class="switch {settings.enable_word_borders ? 'checked' : ''}"
+        onclick={() =>
+          onUpdateSettings({ ...settings, enable_word_borders: !settings.enable_word_borders })}
+      >
+        <span class="switch-thumb"></span>
+      </button>
+    </label>
+
+    <label class="switch-row">
+      <div>
+        <strong>Kinetic Inter-Line Glide</strong>
+        <span>30 ms staggered upward spring cascade &amp; active-line bloom</span>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={settings.enable_line_animations}
+        aria-label="Kinetic Inter-Line Glide"
+        class="switch {settings.enable_line_animations ? 'checked' : ''}"
+        onclick={() =>
+          onUpdateSettings({
+            ...settings,
+            enable_line_animations: !settings.enable_line_animations,
+          })}
+      >
+        <span class="switch-thumb"></span>
+      </button>
+    </label>
+
+    <label class="switch-row">
+      <div>
+        <strong>Depth-of-Field Blur</strong>
+        <span>Soft Gaussian blur on past and upcoming lyric lines</span>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={settings.enable_depth_blur}
+        aria-label="Depth-of-Field Blur"
+        class="switch {settings.enable_depth_blur ? 'checked' : ''}"
+        onclick={() =>
+          onUpdateSettings({ ...settings, enable_depth_blur: !settings.enable_depth_blur })}
+      >
+        <span class="switch-thumb"></span>
+      </button>
+    </label>
+
+    <label class="switch-row">
+      <div>
+        <strong>Card Specular Border</strong>
+        <span>Subtle album-tinted 1.25 px glass rim around Layout A</span>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={settings.enable_card_border}
+        aria-label="Card Specular Border"
+        class="switch {settings.enable_card_border ? 'checked' : ''}"
+        onclick={() =>
+          onUpdateSettings({ ...settings, enable_card_border: !settings.enable_card_border })}
+      >
+        <span class="switch-thumb"></span>
+      </button>
+    </label>
+
+    <label class="switch-row">
+      <div>
+        <strong>Auto-Fade When Paused</strong>
+        <span>Smoothly fade the overlay out after 3 s of pause or silence</span>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={settings.enable_auto_fade}
+        aria-label="Auto-Fade When Paused"
+        class="switch {settings.enable_auto_fade ? 'checked' : ''}"
+        onclick={() =>
+          onUpdateSettings({ ...settings, enable_auto_fade: !settings.enable_auto_fade })}
+      >
+        <span class="switch-thumb"></span>
+      </button>
+    </label>
+
     <label class="switch-row">
       <div>
         <strong>Romanization</strong>

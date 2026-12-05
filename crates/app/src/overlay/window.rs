@@ -74,6 +74,13 @@ pub struct SharedOverlayState {
     pub active_words: Vec<ActiveWord>,
     pub show_interlude_dots: bool,
     pub enable_word_karaoke: bool,
+    pub enable_word_scale: bool,
+    pub word_scale_factor: f32,
+    pub enable_word_borders: bool,
+    pub enable_card_border: bool,
+    pub enable_line_animations: bool,
+    pub enable_depth_blur: bool,
+    pub enable_auto_fade: bool,
     pub enable_romanization: bool,
     pub pending_balloon: Option<(String, String)>,
 }
@@ -261,18 +268,38 @@ pub fn run_overlay_loop(
         }
 
         // Sync unlock window style if changed
-        let snap_clone = {
+        let (
+            snap_clone,
+            active_words_clone,
+            show_interlude_dots,
+            enable_word_karaoke,
+            enable_word_scale,
+            word_scale_factor,
+            enable_word_borders,
+            enable_card_border,
+            enable_line_animations,
+            enable_depth_blur,
+            enable_auto_fade,
+            enable_romanization,
+        ) = {
             let guard = shared.lock().unwrap();
             (
                 guard.snapshot.clone(),
                 guard.active_words.clone(),
                 guard.show_interlude_dots,
                 guard.enable_word_karaoke,
+                guard.enable_word_scale,
+                guard.word_scale_factor,
+                guard.enable_word_borders,
+                guard.enable_card_border,
+                guard.enable_line_animations,
+                guard.enable_depth_blur,
+                guard.enable_auto_fade,
                 guard.enable_romanization,
             )
         };
-        if snap_clone.0.unlocked != user_state.unlocked {
-            user_state.unlocked = snap_clone.0.unlocked;
+        if snap_clone.unlocked != user_state.unlocked {
+            user_state.unlocked = snap_clone.unlocked;
             apply_unlock_window_style(hwnd, user_state.unlocked);
         }
 
@@ -281,11 +308,18 @@ pub fn run_overlay_loop(
         last_frame = now;
 
         let input = RenderFrameInput {
-            snapshot: &snap_clone.0,
-            active_words: &snap_clone.1,
-            show_interlude_dots: snap_clone.2,
-            enable_word_karaoke: snap_clone.3,
-            enable_romanization: snap_clone.4,
+            snapshot: &snap_clone,
+            active_words: &active_words_clone,
+            show_interlude_dots,
+            enable_word_karaoke,
+            enable_word_scale,
+            word_scale_factor,
+            enable_word_borders,
+            enable_card_border,
+            enable_line_animations,
+            enable_depth_blur,
+            enable_auto_fade,
+            enable_romanization,
         };
         if let Ok(anim) = renderer.render_frame(&input, dt) {
             is_animating = anim;

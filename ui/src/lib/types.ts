@@ -83,6 +83,13 @@ export interface VellumSettings {
   lyric_offset_ms: number;
   enable_romanization: boolean;
   enable_word_karaoke: boolean;
+  enable_word_scale: boolean;
+  word_scale_factor: number;
+  enable_word_borders: boolean;
+  enable_card_border: boolean;
+  enable_line_animations: boolean;
+  enable_depth_blur: boolean;
+  enable_auto_fade: boolean;
   show_interlude_dots: boolean;
   spotify_client_id: string | null;
   hotkeys: HotkeyConfig;
@@ -138,6 +145,13 @@ export function defaultSettings(): VellumSettings {
     lyric_offset_ms: 0,
     enable_romanization: true,
     enable_word_karaoke: true,
+    enable_word_scale: true,
+    word_scale_factor: 1.25,
+    enable_word_borders: true,
+    enable_card_border: true,
+    enable_line_animations: true,
+    enable_depth_blur: true,
+    enable_auto_fade: true,
     show_interlude_dots: true,
     spotify_client_id: null,
     hotkeys: {
