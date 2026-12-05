@@ -129,6 +129,7 @@ pub struct OverlayRenderer {
     // Slots: 0 = prev, 1 = active, 2 = next1, 3 = next2
     slots: [LineSpringState; 4],
     last_active_key: Option<String>,
+    word_scales: Vec<f32>,
     anim_time_secs: f32,
     paused_ms: u64,
     auto_fade: f32,
@@ -151,6 +152,7 @@ impl OverlayRenderer {
             palette_fade: PaletteCrossfade::default(),
             slots,
             last_active_key: None,
+            word_scales: Vec::new(),
             anim_time_secs: 0.0,
             paused_ms: 0,
             auto_fade: 1.0,
@@ -227,9 +229,9 @@ impl OverlayRenderer {
 
         let dip_w = (self.gpu.width as f32) * 96.0 / self.gpu.dpi.max(96.0);
         let dip_h = (self.gpu.height as f32) * 96.0 / self.gpu.dpi.max(96.0);
-        let ui_scale = (dip_h / 260.0)
-            .clamp(0.76, 1.85)
-            .min((dip_w / 460.0).clamp(0.76, 1.85));
+        let ui_scale = ((dip_w / 520.0) * (dip_h / 240.0))
+            .sqrt()
+            .clamp(0.80, 2.20);
 
         // Trigger 30ms staggered upward glide cascade when active lyric line changes
         let base_y = if snap.unlocked { 44.0 } else { 22.0 * ui_scale };
@@ -240,6 +242,7 @@ impl OverlayRenderer {
 
         if snap.active_line != self.last_active_key {
             self.last_active_key = snap.active_line.clone();
+            self.word_scales.clear();
             if input.enable_line_animations {
                 let slide = 28.0 * ui_scale;
                 self.slots[0].kick_transition(slide, 1.02, 0.72);
@@ -262,6 +265,34 @@ impl OverlayRenderer {
         for slot in &mut self.slots {
             if slot.step(if input.enable_line_animations { dt_secs } else { 1.0 }) {
                 springs_anim = true;
+            }
+        }
+
+        // Smoothly crossfade word scales so as one word shrinks, the next grows
+        // at the same rate, keeping total line width steady.
+        let word_count = input.active_words.len();
+        if self.word_scales.len() != word_count {
+            self.word_scales.resize(word_count, 1.0);
+        }
+        let lerp_alpha = (1.0 - (-16.0 * dt_secs).exp()).clamp(0.0, 1.0);
+        let mut word_scale_anim = false;
+        for (i, word) in input.active_words.iter().enumerate() {
+            let p = word.progress.clamp(0.0, 1.0);
+            let target = if input.enable_word_karaoke
+                && input.enable_word_scale
+                && p > 0.005
+                && p < 0.995
+            {
+                input.word_scale_factor.clamp(1.0, 1.5)
+            } else {
+                1.0
+            };
+            let cur = &mut self.word_scales[i];
+            *cur += (target - *cur) * lerp_alpha;
+            if (*cur - target).abs() > 0.002 {
+                word_scale_anim = true;
+            } else {
+                *cur = target;
             }
         }
 
@@ -293,7 +324,8 @@ impl OverlayRenderer {
         let scratch = self.ensure_scratch_bitmap()?;
         self.gpu.begin_d2d();
 
-        if effective_opacity > 0.005 {
+        let draw_res = (|| -> Result<()> {
+            if effective_opacity > 0.005 {
             if snap.layout_mode == LayoutMode::FrostedMeshCard
                 && !snap.unlocked
                 && input.enable_card_border
@@ -360,9 +392,28 @@ impl OverlayRenderer {
                         font_size,
                         is_active,
                         max_w,
-                        76.0 * ui_scale,
+                        84.0 * ui_scale,
                         centered,
                     )?;
+                    if is_active
+                        && input.enable_word_karaoke
+                        && input.enable_word_scale
+                        && !input.active_words.is_empty()
+                    {
+                        for (i, word) in input.active_words.iter().enumerate() {
+                            let word_scale = self.word_scales.get(i).copied().unwrap_or(1.0);
+                            if word_scale > 1.002 {
+                                TypographyEngine::apply_active_word_scale(
+                                    &layout,
+                                    text,
+                                    word.byte_start as usize,
+                                    word.byte_len as usize,
+                                    font_size,
+                                    word_scale,
+                                );
+                            }
+                        }
+                    }
                     let y = slot.y_offset.value;
                     let blur = if input.enable_depth_blur {
                         slot.blur_sigma.value
@@ -406,8 +457,6 @@ impl OverlayRenderer {
                                 &palette.stops[2],
                                 &palette.stops[4],
                                 scale_xf,
-                                input.enable_word_scale,
-                                input.word_scale_factor,
                                 input.enable_word_borders,
                             )?;
                         } else {
@@ -492,13 +541,18 @@ impl OverlayRenderer {
             }
         }
 
-        if snap.unlocked {
-            self.draw_unlock_chrome(dip_w, dip_h)?;
-        }
+            if snap.unlocked {
+                self.draw_unlock_chrome(dip_w, dip_h)?;
+            }
+            Ok(())
+        })();
 
-        self.gpu.end_d2d_and_present()?;
+        let present_res = self.gpu.end_d2d_and_present();
+        draw_res?;
+        present_res?;
 
         let is_animating = springs_anim
+            || word_scale_anim
             || palette_anim
             || fade_anim
             || snap.interlude_active
@@ -646,8 +700,6 @@ impl OverlayRenderer {
         lit_rgba: &[f32; 4],
         accent_rgba: &[f32; 4],
         line_xf: Matrix3x2,
-        enable_word_scale: bool,
-        word_scale_factor: f32,
         enable_word_borders: bool,
     ) -> Result<()> {
         // Base un-swept line at dimmer opacity
@@ -767,18 +819,7 @@ impl OverlayRenderer {
                 let grad_iface: ID2D1Brush = grad_brush.cast()?;
 
                 let is_current_word = p > 0.005 && p < 0.995;
-                let word_scale = if enable_word_scale && is_current_word {
-                    let env = (p * std::f32::consts::PI).sin().clamp(0.0, 1.0).powf(0.45);
-                    1.0 + (word_scale_factor.clamp(1.0, 1.5) - 1.0) * env
-                } else {
-                    1.0
-                };
-                let center = Vector2::new(hb.left + hb.width * 0.5, hb.top + hb.height * 0.5);
-                let local_xf = mul_matrix3x2(
-                    Matrix3x2::scale_around(word_scale, word_scale, center),
-                    Matrix3x2::translation(0.0, lift_y),
-                );
-                let word_xf = mul_matrix3x2(local_xf, line_xf);
+                let word_xf = mul_matrix3x2(Matrix3x2::translation(0.0, lift_y), line_xf);
 
                 let clip_rect = D2D_RECT_F {
                     left: hb.left - 1.5,
@@ -809,6 +850,23 @@ impl OverlayRenderer {
                                 D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                             );
                         }
+                        // Cover the glyph interior with soft lit color so the unsung
+                        // right half of the gradient sweep never exposes the dark border pass.
+                        let fill_col = D2D1_COLOR_F {
+                            r: lit_rgba[0],
+                            g: lit_rgba[1],
+                            b: lit_rgba[2],
+                            a: (0.52 * alpha).clamp(0.0, 1.0),
+                        };
+                        let fill_brush: ID2D1SolidColorBrush =
+                            self.gpu.d2d_context.CreateSolidColorBrush(&fill_col, None)?;
+                        let fill_iface: ID2D1Brush = fill_brush.cast()?;
+                        self.gpu.d2d_context.DrawTextLayout(
+                            Vector2::new(x, y),
+                            layout,
+                            &fill_iface,
+                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                        );
                     }
                     self.gpu.d2d_context.DrawTextLayout(
                         Vector2::new(x, y),

@@ -85,6 +85,7 @@ pub struct SharedOverlayState {
     pub enable_auto_fade: bool,
     pub invert_backdrop: bool,
     pub enable_romanization: bool,
+    pub pending_bounds: Option<MonitorBounds>,
     pub pending_balloon: Option<(String, String)>,
 }
 
@@ -121,21 +122,6 @@ impl OverlayWakeup {
                 windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
                 WPARAM(0),
                 LPARAM(0),
-            );
-        }
-        self.wake();
-    }
-
-    pub fn apply_bounds(&self, bounds: &MonitorBounds) {
-        unsafe {
-            let _ = SetWindowPos(
-                HWND(self.hwnd_raw as *mut _),
-                Some(HWND_TOPMOST),
-                bounds.x,
-                bounds.y,
-                bounds.width.max(260) as i32,
-                bounds.height.max(140) as i32,
-                SWP_NOACTIVATE | SWP_NOZORDER,
             );
         }
         self.wake();
@@ -246,7 +232,7 @@ pub fn run_overlay_loop(
     });
 
     let mut last_frame = Instant::now();
-    let mut is_animating = true;
+    let mut is_animating;
 
     loop {
         let mut msg = MSG::default();
@@ -267,10 +253,17 @@ pub fn run_overlay_loop(
 
         // Apply any pending resize
         if let Some((w, h)) = user_state.pending_resize.take() {
-            let _ = renderer.resize(w, h, user_state.dpi);
+            if let Err(err) = renderer.resize(w, h, user_state.dpi) {
+                tracing::warn!(error = %err, width = w, height = h, "overlay resize failed; recreating GPU");
+                if let Ok(new_gpu) = GpuContext::new(hwnd, w, h, user_state.dpi) {
+                    if let Ok(new_renderer) = OverlayRenderer::new(new_gpu) {
+                        renderer = new_renderer;
+                    }
+                }
+            }
         }
 
-        // Sync unlock window style if changed
+        // Sync unlock window style, pending bounds, and render snapshot
         let (
             snap_clone,
             active_words_clone,
@@ -286,8 +279,9 @@ pub fn run_overlay_loop(
             enable_depth_blur,
             enable_auto_fade,
             enable_romanization,
+            pending_bounds,
         ) = {
-            let guard = shared.lock().unwrap();
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.snapshot.clone(),
                 guard.active_words.clone(),
@@ -303,8 +297,25 @@ pub fn run_overlay_loop(
                 guard.enable_depth_blur,
                 guard.enable_auto_fade,
                 guard.enable_romanization,
+                guard.pending_bounds.take(),
             )
         };
+        if let Some(b) = pending_bounds {
+            let bw = b.width.max(260);
+            let bh = b.height.max(140);
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    b.x,
+                    b.y,
+                    bw as i32,
+                    bh as i32,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+            user_state.pending_resize = Some((bw, bh));
+        }
         if snap_clone.unlocked != user_state.unlocked {
             user_state.unlocked = snap_clone.unlocked;
             apply_unlock_window_style(hwnd, user_state.unlocked);
@@ -330,8 +341,23 @@ pub fn run_overlay_loop(
             enable_auto_fade,
             enable_romanization,
         };
-        if let Ok(anim) = renderer.render_frame(&input, dt) {
-            is_animating = anim;
+        match renderer.render_frame(&input, dt) {
+            Ok(anim) => {
+                is_animating = anim;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "overlay render_frame failed; recreating GPU");
+                let mut rc = RECT::default();
+                let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+                let rw = (rc.right - rc.left).max(260) as u32;
+                let rh = (rc.bottom - rc.top).max(140) as u32;
+                if let Ok(new_gpu) = GpuContext::new(hwnd, rw, rh, user_state.dpi) {
+                    if let Ok(new_renderer) = OverlayRenderer::new(new_gpu) {
+                        renderer = new_renderer;
+                    }
+                }
+                is_animating = true;
+            }
         }
 
         // Idle ~0% CPU sleep vs VSync waitable pacing
@@ -570,7 +596,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_SHOW_BALLOON => {
             let balloon = {
-                let mut guard = state.shared.lock().unwrap();
+                let mut guard = state.shared.lock().unwrap_or_else(|e| e.into_inner());
                 guard.pending_balloon.take()
             };
             if let (Some(tray), Some((title, body))) = (&state.tray, balloon) {
@@ -580,7 +606,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TRAY_ICON => {
             let (snap, rom) = {
-                let guard = state.shared.lock().unwrap();
+                let guard = state.shared.lock().unwrap_or_else(|e| e.into_inner());
                 (guard.snapshot.clone(), guard.enable_romanization)
             };
             if let Some(tray) = &state.tray {

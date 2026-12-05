@@ -130,7 +130,7 @@ pub async fn run_control_pipe_server(
 
             // Send initial state snapshot & settings upon connection
             let (init_snap, init_settings) = {
-                let guard = state_clone.lock().unwrap();
+                let guard = state_clone.lock().unwrap_or_else(|e| e.into_inner());
                 (guard.snapshot.clone(), guard.settings.clone())
             };
             let _ = write_frame(&mut writer, &ControlEvent::StateSnapshot(Box::new(init_snap))).await;

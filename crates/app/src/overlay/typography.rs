@@ -8,7 +8,7 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextLayout1, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_EXTRA_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_HIT_TEST_METRICS,
+    DWRITE_HIT_TEST_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_WRAP,
 };
@@ -258,6 +258,11 @@ impl TypographyEngine {
             })?;
             fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
             fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            fmt.SetLineSpacing(
+                DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                font_size * 1.38,
+                font_size * 1.06,
+            )?;
         }
         Ok(fmt)
     }
@@ -313,6 +318,82 @@ impl TypographyEngine {
                 .CreateTextLayout(&utf16, &fmt, max_width.max(40.0), 48.0)?
         };
         Ok(layout)
+    }
+
+    /// Enlarges the currently sung word directly in the DirectWrite layout and
+    /// widens its flanking spaces proportionally so neighboring letters never
+    /// collide or clip.
+    pub fn apply_active_word_scale(
+        layout: &IDWriteTextLayout,
+        full_text: &str,
+        byte_start: usize,
+        byte_len: usize,
+        base_font_size: f32,
+        word_scale: f32,
+    ) {
+        if word_scale <= 1.001 {
+            return;
+        }
+        let Some((pos_u16, len_u16)) = utf8_range_to_utf16(full_text, byte_start, byte_len) else {
+            return;
+        };
+        if len_u16 == 0 {
+            return;
+        }
+
+        let scaled_size = base_font_size * word_scale;
+        let word_range = DWRITE_TEXT_RANGE {
+            startPosition: pos_u16,
+            length: len_u16,
+        };
+        unsafe {
+            let _ = layout.SetFontSize(scaled_size, word_range);
+        }
+        if let Ok(layout1) = layout.cast::<IDWriteTextLayout1>() {
+            let half_tracking = -0.01 * scaled_size;
+            unsafe {
+                let _ = layout1.SetCharacterSpacing(half_tracking, half_tracking, 0.0, word_range);
+            }
+        }
+
+        // Expand flanking whitespace font size proportionally to word_scale
+        // so the enlarged word gets clean breathing room on both sides.
+        let space_size = base_font_size * (1.0 + (word_scale - 1.0) * 0.75);
+        if byte_start > 0 {
+            if let Some(prev_ch) = full_text[..byte_start].chars().next_back() {
+                if prev_ch.is_whitespace() {
+                    let ch_u16 = prev_ch.len_utf16() as u32;
+                    if pos_u16 >= ch_u16 {
+                        unsafe {
+                            let _ = layout.SetFontSize(
+                                space_size,
+                                DWRITE_TEXT_RANGE {
+                                    startPosition: pos_u16 - ch_u16,
+                                    length: ch_u16,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let byte_end = byte_start.saturating_add(byte_len);
+        if byte_end < full_text.len() {
+            if let Some(next_ch) = full_text[byte_end..].chars().next() {
+                if next_ch.is_whitespace() {
+                    let ch_u16 = next_ch.len_utf16() as u32;
+                    unsafe {
+                        let _ = layout.SetFontSize(
+                            space_size,
+                            DWRITE_TEXT_RANGE {
+                                startPosition: pos_u16 + len_u16,
+                                length: ch_u16,
+                            },
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Measures the actual height of a text layout in DIPs.
