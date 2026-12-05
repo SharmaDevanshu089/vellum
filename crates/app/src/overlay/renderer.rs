@@ -227,9 +227,9 @@ impl OverlayRenderer {
 
         let dip_w = (self.gpu.width as f32) * 96.0 / self.gpu.dpi.max(96.0);
         let dip_h = (self.gpu.height as f32) * 96.0 / self.gpu.dpi.max(96.0);
-        let ui_scale = (dip_h / 260.0)
-            .clamp(0.76, 1.85)
-            .min((dip_w / 460.0).clamp(0.76, 1.85));
+        let ui_scale = ((dip_w / 520.0) * (dip_h / 240.0))
+            .sqrt()
+            .clamp(0.80, 2.20);
 
         // Trigger 30ms staggered upward glide cascade when active lyric line changes
         let base_y = if snap.unlocked { 44.0 } else { 22.0 * ui_scale };
@@ -773,7 +773,7 @@ impl OverlayRenderer {
 
                 let is_current_word = p > 0.005 && p < 0.995;
                 let word_scale = if enable_word_scale && is_current_word {
-                    let env = (p * std::f32::consts::PI).sin().clamp(0.0, 1.0).powf(0.45);
+                    let env = (p * std::f32::consts::PI).sin().clamp(0.0, 1.0).powf(0.30);
                     1.0 + (word_scale_factor.clamp(1.0, 1.5) - 1.0) * env
                 } else {
                     1.0
@@ -814,6 +814,23 @@ impl OverlayRenderer {
                                 D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                             );
                         }
+                        // Cover the glyph interior with soft lit color so the unsung
+                        // right half of the gradient sweep never exposes the dark border pass.
+                        let fill_col = D2D1_COLOR_F {
+                            r: lit_rgba[0],
+                            g: lit_rgba[1],
+                            b: lit_rgba[2],
+                            a: (0.52 * alpha).clamp(0.0, 1.0),
+                        };
+                        let fill_brush: ID2D1SolidColorBrush =
+                            self.gpu.d2d_context.CreateSolidColorBrush(&fill_col, None)?;
+                        let fill_iface: ID2D1Brush = fill_brush.cast()?;
+                        self.gpu.d2d_context.DrawTextLayout(
+                            Vector2::new(x, y),
+                            layout,
+                            &fill_iface,
+                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                        );
                     }
                     self.gpu.d2d_context.DrawTextLayout(
                         Vector2::new(x, y),
