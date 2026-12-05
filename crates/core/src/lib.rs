@@ -3,6 +3,7 @@
 //! romanization, persistent settings, and Named Pipe control IPC.
 
 pub mod control_ipc;
+pub mod logging;
 pub mod lyrics;
 pub mod palette;
 pub mod playback;

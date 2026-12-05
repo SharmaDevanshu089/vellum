@@ -234,6 +234,7 @@ fn run_ui_phase(route: Option<String>, reason: Option<String>) {
         let _ = focus_existing_ui_window();
         return;
     };
+    let _ = vellum_core::logging::init_logging("ui");
     let code = settings_ui::run_ui(route, reason);
     if code != 0 {
         std::process::exit(code);
@@ -291,6 +292,7 @@ fn run_daemon() {
     let Some(_daemon_guard) = try_acquire_mutex(DAEMON_MUTEX_NAME) else {
         return;
     };
+    let _ = vellum_core::logging::init_logging("daemon");
 
     let settings = VellumSettings::load_default().unwrap_or_default();
     let initial_bounds = settings
@@ -329,6 +331,7 @@ fn run_daemon() {
         enable_auto_fade: settings.enable_auto_fade,
         invert_backdrop: settings.invert_backdrop,
         enable_romanization: settings.enable_romanization,
+        pending_bounds: None,
         pending_balloon: None,
     }));
 
@@ -406,6 +409,8 @@ fn run_daemon() {
         hook_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut active_hook: Option<vellum_overlay_hook::InjectedSession> = None;
         let mut last_ui_broadcast = Instant::now();
+        let mut settings_dirty = false;
+        let mut save_deadline = tokio::time::Instant::now() + Duration::from_secs(3600);
         let mut last_summary: (Option<String>, Option<String>, bool, SourceStatus) =
             (None, None, false, SourceStatus::Connecting);
 
@@ -423,6 +428,7 @@ fn run_daemon() {
                     if current_track_key.as_deref() == Some(key.as_str()) {
                         match result {
                             LrclibFetchResult::Found(mut payload) => {
+                                tracing::info!(track = %key, lines = payload.lines.len(), synced = payload.synced, "lyrics loaded");
                                 for line in &mut payload.lines {
                                     if line.romanized.is_none() {
                                         line.romanized = romanize_line(&line.text);
@@ -430,10 +436,21 @@ fn run_daemon() {
                                 }
                                 current_lyrics = Some(payload);
                             }
-                            LrclibFetchResult::NotFound | LrclibFetchResult::TransientError(_) => {
+                            LrclibFetchResult::NotFound => {
+                                tracing::info!(track = %key, "lyrics not found");
+                                current_lyrics = None;
+                            }
+                            LrclibFetchResult::TransientError(err) => {
+                                tracing::warn!(track = %key, error = %err, "lyrics transient error");
                                 current_lyrics = None;
                             }
                         }
+                    }
+                }
+                _ = tokio::time::sleep_until(save_deadline), if settings_dirty => {
+                    settings_dirty = false;
+                    if let Err(err) = current_settings.save_default() {
+                        tracing::warn!(error = %err, "failed to flush settings");
                     }
                 }
                 Some(pkce_res) = pkce_rx.recv() => {
@@ -446,7 +463,7 @@ fn run_daemon() {
                     }
                 }
                 Some(cmd) = cmd_rx.recv() => {
-                    let should_quit = handle_control_command(
+                    let (should_quit, dirty) = handle_control_command(
                         cmd,
                         &mut current_settings,
                         &mut coordinator,
@@ -459,7 +476,15 @@ fn run_daemon() {
                         &wakeup,
                         &mut shm_pub,
                     );
+                    if dirty {
+                        settings_dirty = true;
+                        save_deadline = tokio::time::Instant::now() + Duration::from_millis(350);
+                    }
                     if should_quit {
+                        if settings_dirty {
+                            let _ = current_settings.save_default();
+                        }
+                        tracing::info!("daemon shutting down cleanly");
                         wakeup.quit();
                         break;
                     }
@@ -467,7 +492,7 @@ fn run_daemon() {
                 Some(evt) = ui_evt_rx.recv() => {
                     match evt {
                         OverlayUiEvent::Command(cmd) => {
-                            let should_quit = handle_control_command(
+                            let (should_quit, dirty) = handle_control_command(
                                 cmd,
                                 &mut current_settings,
                                 &mut coordinator,
@@ -480,7 +505,15 @@ fn run_daemon() {
                                 &wakeup,
                                 &mut shm_pub,
                             );
+                            if dirty {
+                                settings_dirty = true;
+                                save_deadline = tokio::time::Instant::now() + Duration::from_millis(350);
+                            }
                             if should_quit {
+                                if settings_dirty {
+                                    let _ = current_settings.save_default();
+                                }
+                                tracing::info!("daemon shutting down from overlay");
                                 wakeup.quit();
                                 break;
                             }
@@ -624,10 +657,19 @@ fn run_daemon() {
                         }
                         OverlayUiEvent::BoundsChanged(bounds) => {
                             current_settings.monitor_bounds.insert(bounds.monitor_id.clone(), bounds);
-                            let _ = current_settings.save_default();
+                            settings_dirty = true;
+                            save_deadline = tokio::time::Instant::now() + Duration::from_millis(350);
+                            {
+                                let mut pguard = pipe_clone.lock().unwrap_or_else(|e| e.into_inner());
+                                pguard.settings = current_settings.clone();
+                            }
                             let _ = event_tx_clone.send(ControlEvent::SettingsUpdated(current_settings.clone()));
                         }
                         OverlayUiEvent::QuitDaemon => {
+                            if settings_dirty {
+                                let _ = current_settings.save_default();
+                            }
+                            tracing::info!("daemon quit requested from tray");
                             break;
                         }
                     }
@@ -642,6 +684,9 @@ fn run_daemon() {
                         current_lyrics = None;
                         has_art_palette = false;
                         current_palette = PaletteColors::default();
+                        if let Some(ref k) = new_key {
+                            tracing::info!(track = %k, source = ?pb.active_source, "track changed");
+                        }
 
                         if let Some(bytes) = pb.thumbnail_bytes.as_deref() {
                             current_palette = extract_palette_from_bytes(bytes);
@@ -717,7 +762,7 @@ fn run_daemon() {
                     );
 
                     {
-                        let mut pguard = pipe_clone.lock().unwrap();
+                        let mut pguard = pipe_clone.lock().unwrap_or_else(|e| e.into_inner());
                         pguard.snapshot = snap_clone.clone();
                         pguard.settings = current_settings.clone();
                     }
@@ -767,6 +812,7 @@ fn run_daemon() {
                                     &policy,
                                 ) {
                                     Ok(session) => {
+                                        tracing::info!(pid, exe = %exe_name, "Mode B injected into focused game");
                                         let _ = event_tx_clone.send(ControlEvent::HookStatus {
                                             active: true,
                                             pid: Some(pid),
@@ -776,6 +822,7 @@ fn run_daemon() {
                                         active_hook = Some(session);
                                     }
                                     Err(err) => {
+                                        tracing::warn!(pid, exe = %exe_name, error = %err, "Mode B focused injection failed");
                                         let _ = event_tx_clone.send(ControlEvent::HookStatus {
                                             active: false,
                                             pid: Some(pid),
@@ -894,7 +941,7 @@ fn apply_playback_to_overlay(
         active_line = Some(format!("{} — {}", track.title, track.artist));
     }
 
-    let mut guard = shared.lock().unwrap();
+    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
     let line_changed = guard.snapshot.active_line != active_line;
     guard.snapshot.playing = pb.playing;
     guard.snapshot.position_ms = pb.position_ms;
@@ -929,12 +976,13 @@ fn handle_control_command(
     event_tx: &broadcast::Sender<ControlEvent>,
     wakeup: &OverlayWakeup,
     shm_pub: &mut SharedMemoryPublisher,
-) -> bool {
+) -> (bool, bool) {
     let mut broadcast_settings = false;
+    let mut dirty = false;
     let mut quit = false;
 
     {
-        let mut guard = shared.lock().unwrap();
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         match cmd {
             ControlCommand::ApplySettings(new_settings) => {
                 let source_changed = new_settings.playback_source != settings.playback_source;
@@ -942,7 +990,7 @@ fn handle_control_command(
                 let bounds_changed =
                     new_settings.monitor_bounds.get("primary") != settings.monitor_bounds.get("primary");
                 *settings = new_settings;
-                let _ = settings.save_default();
+                dirty = true;
                 if source_changed {
                     coordinator.set_configured_source(settings.playback_source);
                 }
@@ -953,7 +1001,7 @@ fn handle_control_command(
                 }
                 if bounds_changed {
                     if let Some(bounds) = settings.monitor_bounds.get("primary") {
-                        wakeup.apply_bounds(bounds);
+                        guard.pending_bounds = Some(bounds.clone());
                     }
                 }
                 guard.snapshot.layout_mode = settings.layout_mode;
@@ -974,19 +1022,17 @@ fn handle_control_command(
                 guard.enable_auto_fade = settings.enable_auto_fade;
                 guard.invert_backdrop = settings.invert_backdrop;
                 guard.enable_romanization = settings.enable_romanization;
-                broadcast_settings = true;
             }
             ControlCommand::AdjustOffset { delta_ms } => {
                 settings.lyric_offset_ms += delta_ms;
                 guard.snapshot.lyric_offset_ms = settings.lyric_offset_ms;
-                let _ = settings.save_default();
+                dirty = true;
                 broadcast_settings = true;
             }
             ControlCommand::SetOffset { offset_ms } => {
                 settings.lyric_offset_ms = offset_ms;
                 guard.snapshot.lyric_offset_ms = offset_ms;
-                let _ = settings.save_default();
-                broadcast_settings = true;
+                dirty = true;
             }
             ControlCommand::SwitchSource(src) => {
                 settings.playback_source = src;
@@ -1121,7 +1167,7 @@ fn handle_control_command(
         drop(guard);
 
         {
-            let mut pguard = pipe_state.lock().unwrap();
+            let mut pguard = pipe_state.lock().unwrap_or_else(|e| e.into_inner());
             pguard.snapshot = snap_clone.clone();
             pguard.settings = settings.clone();
         }
@@ -1132,7 +1178,7 @@ fn handle_control_command(
     }
 
     wakeup.wake();
-    quit
+    (quit, dirty)
 }
 
 #[cfg(test)]

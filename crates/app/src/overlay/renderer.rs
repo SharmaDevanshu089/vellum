@@ -293,7 +293,8 @@ impl OverlayRenderer {
         let scratch = self.ensure_scratch_bitmap()?;
         self.gpu.begin_d2d();
 
-        if effective_opacity > 0.005 {
+        let draw_res = (|| -> Result<()> {
+            if effective_opacity > 0.005 {
             if snap.layout_mode == LayoutMode::FrostedMeshCard
                 && !snap.unlocked
                 && input.enable_card_border
@@ -492,11 +493,15 @@ impl OverlayRenderer {
             }
         }
 
-        if snap.unlocked {
-            self.draw_unlock_chrome(dip_w, dip_h)?;
-        }
+            if snap.unlocked {
+                self.draw_unlock_chrome(dip_w, dip_h)?;
+            }
+            Ok(())
+        })();
 
-        self.gpu.end_d2d_and_present()?;
+        let present_res = self.gpu.end_d2d_and_present();
+        draw_res?;
+        present_res?;
 
         let is_animating = springs_anim
             || palette_anim

@@ -117,9 +117,35 @@
     };
   });
 
+  let pendingSettingsTimer: ReturnType<typeof setTimeout> | null = null;
+  let queuedSettings: VellumSettings | null = null;
+  let lastSettingsSentAt = 0;
+
   function updateSettings(next: VellumSettings) {
     settings = next;
-    void sendCommand({ cmd: 'apply_settings', payload: next });
+    queuedSettings = next;
+    const now = performance.now();
+    const elapsed = now - lastSettingsSentAt;
+    if (elapsed >= 33) {
+      if (pendingSettingsTimer) {
+        clearTimeout(pendingSettingsTimer);
+        pendingSettingsTimer = null;
+      }
+      lastSettingsSentAt = now;
+      const payload = queuedSettings;
+      queuedSettings = null;
+      void sendCommand({ cmd: 'apply_settings', payload });
+    } else if (!pendingSettingsTimer) {
+      pendingSettingsTimer = setTimeout(() => {
+        pendingSettingsTimer = null;
+        if (queuedSettings) {
+          lastSettingsSentAt = performance.now();
+          const payload = queuedSettings;
+          queuedSettings = null;
+          void sendCommand({ cmd: 'apply_settings', payload });
+        }
+      }, 33 - elapsed);
+    }
   }
 
   function adjustOffset(deltaMs: number) {
@@ -129,10 +155,36 @@
     void sendCommand({ cmd: 'adjust_offset', payload: { delta_ms: deltaMs } });
   }
 
+  let pendingOffsetTimer: ReturnType<typeof setTimeout> | null = null;
+  let queuedOffset: number | null = null;
+  let lastOffsetSentAt = 0;
+
   function setOffset(offsetMs: number) {
     settings = { ...settings, lyric_offset_ms: offsetMs };
     snapshot = { ...snapshot, lyric_offset_ms: offsetMs };
-    void sendCommand({ cmd: 'set_offset', payload: { offset_ms: offsetMs } });
+    queuedOffset = offsetMs;
+    const now = performance.now();
+    const elapsed = now - lastOffsetSentAt;
+    if (elapsed >= 33) {
+      if (pendingOffsetTimer) {
+        clearTimeout(pendingOffsetTimer);
+        pendingOffsetTimer = null;
+      }
+      lastOffsetSentAt = now;
+      const val = queuedOffset;
+      queuedOffset = null;
+      void sendCommand({ cmd: 'set_offset', payload: { offset_ms: val } });
+    } else if (!pendingOffsetTimer) {
+      pendingOffsetTimer = setTimeout(() => {
+        pendingOffsetTimer = null;
+        if (queuedOffset !== null) {
+          lastOffsetSentAt = performance.now();
+          const val = queuedOffset;
+          queuedOffset = null;
+          void sendCommand({ cmd: 'set_offset', payload: { offset_ms: val } });
+        }
+      }, 33 - elapsed);
+    }
   }
 
   function switchSource(source: PlaybackSource) {

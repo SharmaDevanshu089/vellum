@@ -334,6 +334,13 @@ impl GpuContext {
     pub fn resize(&mut self, width: u32, height: u32, dpi: f32) -> Result<()> {
         let width = width.max(1);
         let height = height.max(1);
+        if width == self.width
+            && height == self.height
+            && (dpi - self.dpi).abs() < 0.1
+            && self.d2d_target.is_some()
+        {
+            return Ok(());
+        }
         self.width = width;
         self.height = height;
         self.dpi = dpi;
