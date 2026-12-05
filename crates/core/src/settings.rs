@@ -86,6 +86,7 @@ pub struct VellumSettings {
     pub hotkeys: HotkeyConfig,
     pub monitor_bounds: HashMap<String, MonitorBounds>,
     pub allowlist: Vec<AllowlistEntry>,
+    pub auto_inject_focused_game: bool,
 }
 
 impl Default for VellumSettings {
@@ -114,6 +115,7 @@ impl Default for VellumSettings {
             hotkeys: HotkeyConfig::default(),
             monitor_bounds: HashMap::new(),
             allowlist: Vec::new(),
+            auto_inject_focused_game: false,
         }
     }
 }

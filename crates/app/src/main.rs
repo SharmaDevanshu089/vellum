@@ -38,13 +38,20 @@ use vellum_core::types::{
 };
 use vellum_ipc::ActiveWord;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, RECT};
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    FindWindowW, GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
+    SetForegroundWindow, ShowWindow, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE,
 };
 
 use ipc_pub::{run_control_pipe_server, PipeServerState, SharedMemoryPublisher};
+use vellum_overlay_hook::{
+    default_hook_dll_path, inject_into_process, AllowlistPolicy, InjectedSession,
+};
 use overlay::window::{
     is_competitive_fullscreen_active, run_overlay_loop, OverlayUiEvent, OverlayWakeup,
     SharedOverlayState,
@@ -86,6 +93,76 @@ fn is_mutex_held(name: PCWSTR) -> bool {
         } else {
             false
         }
+    }
+}
+
+fn detect_focused_large_game() -> Option<(u32, String)> {
+    const IGNORED_EXES: &[&str] = &[
+        "vellum.exe",
+        "explorer.exe",
+        "dwm.exe",
+        "applicationframehost.exe",
+        "searchhost.exe",
+        "shellexperiencehost.exe",
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "code.exe",
+        "windowsterminal.exe",
+        "powershell.exe",
+        "cmd.exe",
+    ];
+
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return None;
+        }
+        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(1);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN).max(1);
+        let win_w = rect.right - rect.left;
+        let win_h = rect.bottom - rect.top;
+        if win_w < (screen_w * 85) / 100 || win_h < (screen_h * 85) / 100 {
+            return None;
+        }
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+
+        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(proc_handle);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full_path = String::from_utf16_lossy(&buf[..len as usize]);
+        let exe_name = std::path::Path::new(&full_path)
+            .file_name()?
+            .to_string_lossy()
+            .to_string();
+        let lower = exe_name.to_ascii_lowercase();
+        if IGNORED_EXES.contains(&lower.as_str()) {
+            return None;
+        }
+        if vellum_overlay_hook::check_anticheat_blocklist(&exe_name).is_some() {
+            return None;
+        }
+        Some((pid, exe_name))
     }
 }
 
@@ -248,6 +325,7 @@ fn run_daemon() {
         enable_line_animations: settings.enable_line_animations,
         enable_depth_blur: settings.enable_depth_blur,
         enable_auto_fade: settings.enable_auto_fade,
+        invert_backdrop: settings.invert_backdrop,
         enable_romanization: settings.enable_romanization,
         pending_balloon: None,
     }));
@@ -320,6 +398,9 @@ fn run_daemon() {
         let mut spotify_next_poll = tokio::time::Instant::now();
         let mut frame_tick = tokio::time::interval(Duration::from_millis(16));
         frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut hook_tick = tokio::time::interval(Duration::from_millis(1500));
+        hook_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut active_hook: Option<vellum_overlay_hook::InjectedSession> = None;
         let mut last_ui_broadcast = Instant::now();
         let mut last_summary: (Option<String>, Option<String>, bool, SourceStatus) =
             (None, None, false, SourceStatus::Connecting);
@@ -643,6 +724,56 @@ fn run_daemon() {
                         wakeup.wake();
                     }
                 }
+                _ = hook_tick.tick() => {
+                    if let Some(session) = active_hook.as_ref() {
+                        if session.poll_status() != vellum_overlay_hook::ProcessExitStatus::Running {
+                            active_hook = None;
+                            let _ = event_tx_clone.send(ControlEvent::HookStatus {
+                                active: false,
+                                pid: None,
+                                process_name: None,
+                                message: Some("Target game exited".to_string()),
+                            });
+                        }
+                    }
+
+                    if current_settings.render_mode == RenderMode::DllHook
+                        && current_settings.auto_inject_focused_game
+                        && active_hook.is_none()
+                    {
+                        if let Some((pid, exe_name)) = detect_focused_large_game() {
+                            if let Some(dll_path) = vellum_overlay_hook::default_hook_dll_path() {
+                                let policy = vellum_overlay_hook::AllowlistPolicy::new(
+                                    true,
+                                    [exe_name.as_str()],
+                                );
+                                match vellum_overlay_hook::inject_into_process(
+                                    &exe_name,
+                                    &dll_path,
+                                    &policy,
+                                ) {
+                                    Ok(session) => {
+                                        let _ = event_tx_clone.send(ControlEvent::HookStatus {
+                                            active: true,
+                                            pid: Some(pid),
+                                            process_name: Some(exe_name),
+                                            message: Some("Injected into focused game".to_string()),
+                                        });
+                                        active_hook = Some(session);
+                                    }
+                                    Err(err) => {
+                                        let _ = event_tx_clone.send(ControlEvent::HookStatus {
+                                            active: false,
+                                            pid: Some(pid),
+                                            process_name: Some(exe_name),
+                                            message: Some(err.to_string()),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     });
@@ -767,7 +898,7 @@ fn apply_playback_to_overlay(
     guard.snapshot.attention = pb.attention.clone();
     guard.active_words = active_words;
 
-    shm_pub.publish(&guard.snapshot, &guard.active_words);
+    shm_pub.publish(&guard);
     (guard.snapshot.clone(), line_changed)
 }
 
@@ -827,6 +958,7 @@ fn handle_control_command(
                 guard.enable_line_animations = settings.enable_line_animations;
                 guard.enable_depth_blur = settings.enable_depth_blur;
                 guard.enable_auto_fade = settings.enable_auto_fade;
+                guard.invert_backdrop = settings.invert_backdrop;
                 guard.enable_romanization = settings.enable_romanization;
                 broadcast_settings = true;
             }
@@ -931,12 +1063,40 @@ fn handle_control_command(
                 let _ = settings.save_default();
                 broadcast_settings = true;
             }
-            ControlCommand::InjectHook { .. } | ControlCommand::EjectHook { .. } => {
-                let _ = vellum_overlay_hook::default_hook_dll_path();
+            ControlCommand::InjectHook { process_name, .. } => {
+                let allowed = settings
+                    .allowlist
+                    .iter()
+                    .map(|e| e.process_name.as_str());
+                let policy = AllowlistPolicy::new(!settings.allowlist.is_empty(), allowed);
+                let result: Result<InjectedSession, String> = match default_hook_dll_path() {
+                    Some(dll_path) => inject_into_process(&process_name, &dll_path, &policy)
+                        .map_err(|e| e.to_string()),
+                    None => Err("vellum_overlay_hook.dll not found next to vellum.exe".to_string()),
+                };
+                if let Err(message) = result {
+                    let reason = AttentionReason::HookInjectionFailed {
+                        process_name,
+                        message,
+                    };
+                    guard.snapshot.attention = Some(reason.clone());
+                    let _ = event_tx.send(ControlEvent::AttentionRequired(reason));
+                } else {
+                    settings.render_mode = RenderMode::DllHook;
+                    guard.snapshot.render_mode = RenderMode::DllHook;
+                    let _ = settings.save_default();
+                    broadcast_settings = true;
+                }
+            }
+            ControlCommand::EjectHook { .. } => {
+                settings.render_mode = RenderMode::Compositor;
+                guard.snapshot.render_mode = RenderMode::Compositor;
+                let _ = settings.save_default();
+                broadcast_settings = true;
             }
         }
 
-        shm_pub.publish(&guard.snapshot, &guard.active_words);
+        shm_pub.publish(&guard);
         let snap_clone = guard.snapshot.clone();
         drop(guard);
 

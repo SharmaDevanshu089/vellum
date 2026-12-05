@@ -30,9 +30,21 @@
   let showRiskModal = $state(false);
   let pendingAction = $state<
     | { kind: 'enable_mode_b' }
+    | { kind: 'enable_auto_inject_focused' }
     | { kind: 'add_auto_inject'; entry: AllowlistEntry }
     | null
   >(null);
+
+  function toggleFocusedGameAutoInject(e: Event) {
+    const checked = (e.currentTarget as HTMLInputElement).checked;
+    if (checked) {
+      (e.currentTarget as HTMLInputElement).checked = false;
+      pendingAction = { kind: 'enable_auto_inject_focused' };
+      showRiskModal = true;
+      return;
+    }
+    onUpdateSettings({ ...settings, auto_inject_focused_game: false });
+  }
 
   function requestRenderMode(mode: RenderMode) {
     if (mode === 'dll_hook' && settings.render_mode !== 'dll_hook') {
@@ -77,6 +89,12 @@
     }
     if (pendingAction.kind === 'enable_mode_b') {
       onUpdateSettings({ ...settings, render_mode: 'dll_hook' });
+    } else if (pendingAction.kind === 'enable_auto_inject_focused') {
+      onUpdateSettings({
+        ...settings,
+        render_mode: 'dll_hook',
+        auto_inject_focused_game: true,
+      });
     } else if (pendingAction.kind === 'add_auto_inject') {
       commitAddEntry(pendingAction.entry);
     }
@@ -150,6 +168,22 @@
       </p>
     </button>
   </div>
+
+  <section class="glass-card add-card">
+    <label class="checkbox-label">
+      <input
+        type="checkbox"
+        checked={settings.auto_inject_focused_game}
+        onchange={toggleFocusedGameAutoInject}
+      />
+      <div>
+        <strong>Auto-inject into current large game in focus</strong>
+        <span style="display:block; font-size:12px; color:var(--text-secondary); margin-top:2px;">
+          Automatically injects Mode B into the active fullscreen/large game window (still enforces the anti-cheat blocklist).
+        </span>
+      </div>
+    </label>
+  </section>
 
   <section class="glass-card add-card">
     <h3>Add Executable to Allowlist</h3>

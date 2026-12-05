@@ -98,6 +98,7 @@ export interface VellumSettings {
   hotkeys: HotkeyConfig;
   monitor_bounds: Record<string, MonitorBounds>;
   allowlist: AllowlistEntry[];
+  auto_inject_focused_game: boolean;
 }
 
 export type ControlCommand =
@@ -168,6 +169,7 @@ export function defaultSettings(): VellumSettings {
     },
     monitor_bounds: {},
     allowlist: [],
+    auto_inject_focused_game: false,
   };
 }
 

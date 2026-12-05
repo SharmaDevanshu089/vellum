@@ -126,26 +126,28 @@ async fn pipe_client_loop(app: AppHandle, state: Arc<UiSharedState>) {
                 let _ = tx.send(ControlCommand::RequestState);
 
                 let (mut reader, mut writer) = split(client);
+                let app_reader = app.clone();
+                let state_reader = Arc::clone(&state);
 
-                loop {
-                    tokio::select! {
-                        maybe_cmd = rx.recv() => {
-                            match maybe_cmd {
-                                Some(cmd) => {
-                                    if write_frame(&mut writer, &cmd).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                None => break,
-                            }
-                        }
-                        read_res = read_frame::<_, ControlEvent>(&mut reader) => {
-                            match read_res {
-                                Ok(Some(evt)) => handle_daemon_event(&app, &state, evt).await,
-                                Ok(None) | Err(_) => break,
-                            }
+                // Dedicated reader & writer tasks so `read_frame` is never cancelled
+                // mid-frame when outgoing commands are sent.
+                let writer_task = tokio::spawn(async move {
+                    while let Some(cmd) = rx.recv().await {
+                        if write_frame(&mut writer, &cmd).await.is_err() {
+                            break;
                         }
                     }
+                });
+
+                let reader_task = tokio::spawn(async move {
+                    while let Ok(Some(evt)) = read_frame::<_, ControlEvent>(&mut reader).await {
+                        handle_daemon_event(&app_reader, &state_reader, evt).await;
+                    }
+                });
+
+                tokio::select! {
+                    _ = writer_task => {}
+                    _ = reader_task => {}
                 }
 
                 {
