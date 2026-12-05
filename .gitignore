@@ -5,3 +5,8 @@ crates/app/gen/
 .env*
 *.db
 *.log
+
+# Raw local captures (organized equivalents live in docs/media/ and release assets)
+app *.png
+Overlay screenshot not good looking.png
+sample video.mp4
