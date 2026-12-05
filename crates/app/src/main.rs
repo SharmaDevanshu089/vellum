@@ -19,8 +19,24 @@ use std::time::{Duration, Instant};
 use tokio::net::windows::named_pipe::ClientOptions;
 use tokio::sync::{broadcast, mpsc};
 use vellum_core::control_ipc::{ControlCommand, ControlEvent, CONTROL_PIPE_NAME};
+use vellum_core::lyrics::cache::{CachedLyrics, LyricsCache};
+use vellum_core::lyrics::lrclib::{LrclibClient, LrclibFetchResult};
+use vellum_core::lyrics::word_timing::generate_word_timings;
+use vellum_core::lyrics::{active_line_index, track_key};
+use vellum_core::palette::extract_palette_from_bytes;
+use vellum_core::playback::gsmtc::GsmtcWorker;
+use vellum_core::playback::spotify::{
+    await_loopback_callback, build_authorize_url, generate_pkce, redirect_uri,
+    KeyringCredentialStore, SpotifyClient,
+};
+use vellum_core::playback::{PlaybackCoordinator, PlaybackState};
+use vellum_core::romanize::romanize_line;
 use vellum_core::settings::{MonitorBounds, VellumSettings};
-use vellum_core::types::{AttentionReason, LayoutMode, OverlaySnapshot, RenderMode};
+use vellum_core::types::{
+    AttentionReason, LayoutMode, LyricsPayload, OverlaySnapshot, PaletteColors, PlaybackSource,
+    RenderMode, SourceStatus,
+};
+use vellum_ipc::ActiveWord;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -242,6 +258,13 @@ fn run_daemon() {
         .build()
         .expect("tokio runtime");
 
+    let gsmtc_worker = GsmtcWorker::spawn(Duration::from_millis(250));
+    let mut gsmtc_rx = gsmtc_worker.subscribe();
+    let lyrics_cache = LyricsCache::open_default()
+        .ok()
+        .map(|c| Arc::new(Mutex::new(c)));
+    let lrclib_client = Arc::new(LrclibClient::new());
+
     // Start Named Pipe server
     rt.spawn(run_control_pipe_server(
         Arc::clone(&pipe_state),
@@ -254,7 +277,8 @@ fn run_daemon() {
         spawn_detached_self(&["--ui", "--route=onboarding"]);
     }
 
-    // Spawn coordinator task that processes ControlCommand & OverlayUiEvent
+    // Spawn coordinator task that drives GSMTC/Spotify playback, lyrics, palette,
+    // ControlCommand, and OverlayUiEvent.
     let shared_clone = Arc::clone(&shared_overlay);
     let pipe_clone = Arc::clone(&pipe_state);
     let event_tx_clone = event_tx.clone();
@@ -264,13 +288,77 @@ fn run_daemon() {
         };
         let mut shm_pub = SharedMemoryPublisher::new();
         let mut current_settings = settings;
+        let mut coordinator = PlaybackCoordinator::new(current_settings.playback_source);
+        coordinator.apply_gsmtc_sample(gsmtc_rx.borrow_and_update().clone());
+
+        let mut spotify_client = SpotifyClient::new(
+            current_settings
+                .spotify_client_id
+                .clone()
+                .unwrap_or_default(),
+        );
+        let cred_store = KeyringCredentialStore;
+
+        let (lyrics_tx, mut lyrics_rx) =
+            mpsc::unbounded_channel::<(String, LrclibFetchResult)>();
+        let (pkce_tx, mut pkce_rx) = mpsc::unbounded_channel::<Result<(), String>>();
+
+        let mut current_track_key: Option<String> = None;
+        let mut current_lyrics: Option<LyricsPayload> = None;
+        let mut current_palette = PaletteColors::default();
+        let mut has_art_palette = false;
+        let mut last_attention: Option<AttentionReason> = None;
+        let mut spotify_next_poll = tokio::time::Instant::now();
+        let mut frame_tick = tokio::time::interval(Duration::from_millis(16));
+        frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_ui_broadcast = Instant::now();
+        let mut last_summary: (Option<String>, Option<String>, bool, SourceStatus) =
+            (None, None, false, SourceStatus::Connecting);
 
         loop {
             tokio::select! {
+                Ok(()) = gsmtc_rx.changed() => {
+                    let sample = gsmtc_rx.borrow_and_update().clone();
+                    coordinator.apply_gsmtc_sample(sample);
+                }
+                _ = tokio::time::sleep_until(spotify_next_poll), if current_settings.playback_source == PlaybackSource::SpotifyPkce => {
+                    let delay = coordinator.poll_spotify(&mut spotify_client, &cred_store).await;
+                    spotify_next_poll = tokio::time::Instant::now() + delay;
+                }
+                Some((key, result)) = lyrics_rx.recv() => {
+                    if current_track_key.as_deref() == Some(key.as_str()) {
+                        match result {
+                            LrclibFetchResult::Found(mut payload) => {
+                                for line in &mut payload.lines {
+                                    if line.romanized.is_none() {
+                                        line.romanized = romanize_line(&line.text);
+                                    }
+                                }
+                                current_lyrics = Some(payload);
+                            }
+                            LrclibFetchResult::NotFound | LrclibFetchResult::TransientError(_) => {
+                                current_lyrics = None;
+                            }
+                        }
+                    }
+                }
+                Some(pkce_res) = pkce_rx.recv() => {
+                    if pkce_res.is_ok() {
+                        current_settings.playback_source = PlaybackSource::SpotifyPkce;
+                        let _ = current_settings.save_default();
+                        coordinator.set_configured_source(PlaybackSource::SpotifyPkce);
+                        spotify_next_poll = tokio::time::Instant::now();
+                        let _ = event_tx_clone.send(ControlEvent::SettingsUpdated(current_settings.clone()));
+                    }
+                }
                 Some(cmd) = cmd_rx.recv() => {
                     let should_quit = handle_control_command(
                         cmd,
                         &mut current_settings,
+                        &mut coordinator,
+                        &mut spotify_client,
+                        &cred_store,
+                        &pkce_tx,
                         &shared_clone,
                         &pipe_clone,
                         &event_tx_clone,
@@ -288,6 +376,10 @@ fn run_daemon() {
                             let should_quit = handle_control_command(
                                 cmd,
                                 &mut current_settings,
+                                &mut coordinator,
+                                &mut spotify_client,
+                                &cred_store,
+                                &pkce_tx,
                                 &shared_clone,
                                 &pipe_clone,
                                 &event_tx_clone,
@@ -320,6 +412,10 @@ fn run_daemon() {
                             let _ = handle_control_command(
                                 ControlCommand::ApplySettings(current_settings.clone()),
                                 &mut current_settings,
+                                &mut coordinator,
+                                &mut spotify_client,
+                                &cred_store,
+                                &pkce_tx,
                                 &shared_clone,
                                 &pipe_clone,
                                 &event_tx_clone,
@@ -335,6 +431,10 @@ fn run_daemon() {
                             let _ = handle_control_command(
                                 ControlCommand::ApplySettings(current_settings.clone()),
                                 &mut current_settings,
+                                &mut coordinator,
+                                &mut spotify_client,
+                                &cred_store,
+                                &pkce_tx,
                                 &shared_clone,
                                 &pipe_clone,
                                 &event_tx_clone,
@@ -347,6 +447,10 @@ fn run_daemon() {
                             let _ = handle_control_command(
                                 ControlCommand::ApplySettings(current_settings.clone()),
                                 &mut current_settings,
+                                &mut coordinator,
+                                &mut spotify_client,
+                                &cred_store,
+                                &pkce_tx,
                                 &shared_clone,
                                 &pipe_clone,
                                 &event_tx_clone,
@@ -365,6 +469,10 @@ fn run_daemon() {
                             let _ = handle_control_command(
                                 ControlCommand::ApplySettings(current_settings.clone()),
                                 &mut current_settings,
+                                &mut coordinator,
+                                &mut spotify_client,
+                                &cred_store,
+                                &pkce_tx,
                                 &shared_clone,
                                 &pipe_clone,
                                 &event_tx_clone,
@@ -377,6 +485,10 @@ fn run_daemon() {
                             let _ = handle_control_command(
                                 ControlCommand::ApplySettings(current_settings.clone()),
                                 &mut current_settings,
+                                &mut coordinator,
+                                &mut spotify_client,
+                                &cred_store,
+                                &pkce_tx,
                                 &shared_clone,
                                 &pipe_clone,
                                 &event_tx_clone,
@@ -390,9 +502,104 @@ fn run_daemon() {
                             let _ = event_tx_clone.send(ControlEvent::SettingsUpdated(current_settings.clone()));
                         }
                         OverlayUiEvent::QuitDaemon => {
-                            let _ = notify_attention; // keep helper referenced cleanly
                             break;
                         }
+                    }
+                }
+                _ = frame_tick.tick() => {
+                    let pb = coordinator.snapshot();
+
+                    // Detect track changes -> palette + async LRCLIB fetch
+                    let new_key = pb.track.as_ref().map(track_key);
+                    if new_key != current_track_key {
+                        current_track_key = new_key.clone();
+                        current_lyrics = None;
+                        has_art_palette = false;
+                        current_palette = PaletteColors::default();
+
+                        if let Some(bytes) = pb.thumbnail_bytes.as_deref() {
+                            current_palette = extract_palette_from_bytes(bytes);
+                            has_art_palette = true;
+                        }
+
+                        if let (Some(key), Some(track)) = (new_key, pb.track.clone()) {
+                            let cache_opt = lyrics_cache.clone();
+                            let client = Arc::clone(&lrclib_client);
+                            let ltx = lyrics_tx.clone();
+                            tokio::spawn(async move {
+                                let cached_res = cache_opt.as_ref().and_then(|c| {
+                                    let guard = c.lock().ok()?;
+                                    match guard.get_lyrics(&key).ok()? {
+                                        CachedLyrics::Hit(p) => Some(LrclibFetchResult::Found(p)),
+                                        CachedLyrics::NegativeHit => Some(LrclibFetchResult::NotFound),
+                                        CachedLyrics::Miss => None,
+                                    }
+                                });
+                                let res = if let Some(hit) = cached_res {
+                                    hit
+                                } else {
+                                    let fetched = client.fetch_lyrics(&key, &track).await;
+                                    if let Some(c) = &cache_opt {
+                                        if let Ok(guard) = c.lock() {
+                                            match &fetched {
+                                                LrclibFetchResult::Found(p) => {
+                                                    let _ = guard.put_lyrics(&key, p);
+                                                }
+                                                LrclibFetchResult::NotFound => {
+                                                    let _ = guard.put_negative_hit(&key);
+                                                }
+                                                LrclibFetchResult::TransientError(_) => {}
+                                            }
+                                        }
+                                    }
+                                    fetched
+                                };
+                                let _ = ltx.send((key, res));
+                            });
+                        }
+                    } else if !has_art_palette {
+                        if let Some(bytes) = pb.thumbnail_bytes.as_deref() {
+                            current_palette = extract_palette_from_bytes(bytes);
+                            has_art_palette = true;
+                        }
+                    }
+
+                    if pb.attention != last_attention {
+                        last_attention = pb.attention.clone();
+                        if let Some(reason) = &pb.attention {
+                            notify_attention(reason, &shared_clone, &wakeup, &event_tx_clone);
+                        }
+                    }
+
+                    let (snap_clone, active_words_changed) = apply_playback_to_overlay(
+                        &pb,
+                        current_lyrics.as_ref(),
+                        &current_palette,
+                        &current_settings,
+                        &shared_clone,
+                        &mut shm_pub,
+                    );
+
+                    {
+                        let mut pguard = pipe_clone.lock().unwrap();
+                        pguard.snapshot = snap_clone.clone();
+                        pguard.settings = current_settings.clone();
+                    }
+
+                    let summary = (
+                        snap_clone.track.as_ref().map(|t| t.title.clone()),
+                        snap_clone.active_line.clone(),
+                        snap_clone.playing,
+                        snap_clone.source_status.clone(),
+                    );
+                    let major_change = summary != last_summary || active_words_changed;
+                    if major_change || (pb.playing && last_ui_broadcast.elapsed() >= Duration::from_millis(200)) {
+                        last_summary = summary;
+                        last_ui_broadcast = Instant::now();
+                        let _ = event_tx_clone.send(ControlEvent::StateSnapshot(Box::new(snap_clone)));
+                    }
+                    if pb.playing || major_change {
+                        wakeup.wake();
                     }
                 }
             }
@@ -401,11 +608,136 @@ fn run_daemon() {
 
     // Run native Win32 + DirectComposition overlay loop on main thread
     let _ = run_overlay_loop(initial_bounds, shared_overlay, ui_evt_tx, ready_tx);
+    gsmtc_worker.stop();
 }
 
+fn apply_playback_to_overlay(
+    pb: &PlaybackState,
+    lyrics: Option<&LyricsPayload>,
+    palette: &PaletteColors,
+    settings: &VellumSettings,
+    shared: &Arc<Mutex<SharedOverlayState>>,
+    shm_pub: &mut SharedMemoryPublisher,
+) -> (OverlaySnapshot, bool) {
+    let adjusted_pos_ms = (pb.position_ms as i64 + settings.lyric_offset_ms).max(0) as u64;
+
+    let mut prev_line = None;
+    let mut active_line = None;
+    let mut romanized_line = None;
+    let mut next_line_1 = None;
+    let mut next_line_2 = None;
+    let mut active_words = Vec::new();
+    let mut interlude_active = false;
+    let mut interlude_progress = 0.0_f32;
+
+    if let Some(payload) = lyrics {
+        if payload.synced && !payload.lines.is_empty() {
+            let idx_opt = active_line_index(payload, adjusted_pos_ms);
+            match idx_opt {
+                Some(idx) => {
+                    let line = &payload.lines[idx];
+                    let next_start = payload.lines.get(idx + 1).map(|l| l.start_ms);
+                    let line_end = line
+                        .end_ms
+                        .or(next_start)
+                        .unwrap_or_else(|| line.start_ms.saturating_add(4_000));
+
+                    if let Some(ns) = next_start {
+                        let gap_start = line.end_ms.unwrap_or_else(|| line.start_ms.saturating_add(3_500));
+                        if ns > gap_start && ns - gap_start >= 5_000 && adjusted_pos_ms >= gap_start {
+                            interlude_active = true;
+                            interlude_progress = ((adjusted_pos_ms - gap_start) as f32
+                                / (ns - gap_start) as f32)
+                                .clamp(0.0, 1.0);
+                        }
+                    }
+
+                    if !interlude_active {
+                        if idx > 0 {
+                            prev_line = Some(payload.lines[idx - 1].text.clone());
+                        }
+                        active_line = Some(line.text.clone());
+                        romanized_line = line.romanized.clone();
+                        next_line_1 = payload.lines.get(idx + 1).map(|l| l.text.clone());
+                        next_line_2 = payload.lines.get(idx + 2).map(|l| l.text.clone());
+
+                        let words = if !line.words.is_empty() {
+                            line.words.clone()
+                        } else {
+                            generate_word_timings(&line.text, line.start_ms, Some(line_end))
+                        };
+                        for w in words {
+                            let dur = w.end_ms.saturating_sub(w.start_ms).max(1) as f32;
+                            let progress = if adjusted_pos_ms <= w.start_ms {
+                                0.0
+                            } else if adjusted_pos_ms >= w.end_ms {
+                                1.0
+                            } else {
+                                ((adjusted_pos_ms - w.start_ms) as f32 / dur).clamp(0.0, 1.0)
+                            };
+                            active_words.push(ActiveWord {
+                                start_ms: w.start_ms as u32,
+                                end_ms: w.end_ms as u32,
+                                byte_start: w.byte_start,
+                                byte_len: w.byte_len,
+                                progress,
+                            });
+                        }
+                    } else {
+                        next_line_1 = next_start.and_then(|_| payload.lines.get(idx + 1).map(|l| l.text.clone()));
+                        next_line_2 = payload.lines.get(idx + 2).map(|l| l.text.clone());
+                    }
+                }
+                None => {
+                    let first_start = payload.lines[0].start_ms;
+                    if first_start >= 5_000 && adjusted_pos_ms < first_start {
+                        interlude_active = true;
+                        interlude_progress = (adjusted_pos_ms as f32 / first_start as f32).clamp(0.0, 1.0);
+                    }
+                    next_line_1 = Some(payload.lines[0].text.clone());
+                    next_line_2 = payload.lines.get(1).map(|l| l.text.clone());
+                }
+            }
+        } else if !payload.lines.is_empty() {
+            active_line = Some(payload.lines[0].text.clone());
+            romanized_line = payload.lines[0].romanized.clone();
+            next_line_1 = payload.lines.get(1).map(|l| l.text.clone());
+            next_line_2 = payload.lines.get(2).map(|l| l.text.clone());
+        }
+    } else if let Some(track) = &pb.track {
+        active_line = Some(format!("{} — {}", track.title, track.artist));
+    }
+
+    let mut guard = shared.lock().unwrap();
+    let line_changed = guard.snapshot.active_line != active_line;
+    guard.snapshot.playing = pb.playing;
+    guard.snapshot.position_ms = pb.position_ms;
+    guard.snapshot.source = pb.active_source;
+    guard.snapshot.source_status = pb.source_status.clone();
+    guard.snapshot.track = pb.track.clone();
+    guard.snapshot.palette = *palette;
+    guard.snapshot.prev_line = prev_line;
+    guard.snapshot.active_line = active_line;
+    guard.snapshot.romanized_line = romanized_line;
+    guard.snapshot.next_line_1 = next_line_1;
+    guard.snapshot.next_line_2 = next_line_2;
+    guard.snapshot.interlude_active = interlude_active;
+    guard.snapshot.interlude_progress = interlude_progress;
+    guard.snapshot.attention = pb.attention.clone();
+    guard.active_words = active_words;
+
+    shm_pub.publish(&guard.snapshot, &guard.active_words);
+    (guard.snapshot.clone(), line_changed)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_control_command(
     cmd: ControlCommand,
     settings: &mut VellumSettings,
+    coordinator: &mut PlaybackCoordinator,
+    spotify_client: &mut SpotifyClient,
+    cred_store: &KeyringCredentialStore,
+    pkce_tx: &mpsc::UnboundedSender<Result<(), String>>,
     shared: &Arc<Mutex<SharedOverlayState>>,
     pipe_state: &Arc<Mutex<PipeServerState>>,
     event_tx: &broadcast::Sender<ControlEvent>,
@@ -419,8 +751,18 @@ fn handle_control_command(
         let mut guard = shared.lock().unwrap();
         match cmd {
             ControlCommand::ApplySettings(new_settings) => {
+                let source_changed = new_settings.playback_source != settings.playback_source;
+                let client_id_changed = new_settings.spotify_client_id != settings.spotify_client_id;
                 *settings = new_settings;
                 let _ = settings.save_default();
+                if source_changed {
+                    coordinator.set_configured_source(settings.playback_source);
+                }
+                if client_id_changed {
+                    spotify_client.set_client_id(
+                        settings.spotify_client_id.clone().unwrap_or_default(),
+                    );
+                }
                 guard.snapshot.layout_mode = settings.layout_mode;
                 guard.snapshot.render_mode = settings.render_mode;
                 guard.snapshot.overall_opacity = settings.overall_opacity;
@@ -445,6 +787,7 @@ fn handle_control_command(
             }
             ControlCommand::SwitchSource(src) => {
                 settings.playback_source = src;
+                coordinator.set_configured_source(src);
                 guard.snapshot.source = src;
                 let _ = settings.save_default();
                 broadcast_settings = true;
@@ -484,8 +827,53 @@ fn handle_control_command(
             ControlCommand::ShutdownDaemon => {
                 quit = true;
             }
-            ControlCommand::StartSpotifyPkce
-            | ControlCommand::DisconnectSpotify => {}
+            ControlCommand::StartSpotifyPkce => {
+                if let Some(cid) = settings.spotify_client_id.clone().filter(|s| !s.trim().is_empty()) {
+                    let pkce = generate_pkce();
+                    let redir = redirect_uri(8888);
+                    if let Ok(url) = build_authorize_url(&cid, &redir, &pkce) {
+                        let _ = std::process::Command::new("cmd")
+                            .args(["/C", "start", "", &url])
+                            .creation_flags(DETACHED_PROCESS)
+                            .spawn();
+                        let tx = pkce_tx.clone();
+                        let expected_state = pkce.state.clone();
+                        let verifier = pkce.verifier.clone();
+                        tokio::spawn(async move {
+                            let res = match await_loopback_callback(
+                                8888,
+                                &expected_state,
+                                Duration::from_secs(120),
+                            )
+                            .await
+                            {
+                                Ok(code) => {
+                                    let mut client = SpotifyClient::new(cid);
+                                    let store = KeyringCredentialStore;
+                                    client
+                                        .exchange_code(&code, &verifier, &redir, &store)
+                                        .await
+                                        .map(|_| ())
+                                        .map_err(|e| e.to_string())
+                                }
+                                Err(e) => Err(e.to_string()),
+                            };
+                            let _ = tx.send(res);
+                        });
+                    }
+                } else {
+                    guard.snapshot.attention = Some(AttentionReason::SpotifyAuthRequired);
+                }
+            }
+            ControlCommand::DisconnectSpotify => {
+                spotify_client.clear_token();
+                let _ = cred_store;
+                settings.playback_source = PlaybackSource::Gsmtc;
+                coordinator.set_configured_source(PlaybackSource::Gsmtc);
+                guard.snapshot.source = PlaybackSource::Gsmtc;
+                let _ = settings.save_default();
+                broadcast_settings = true;
+            }
             ControlCommand::InjectHook { .. } | ControlCommand::EjectHook { .. } => {
                 let _ = vellum_overlay_hook::default_hook_dll_path();
             }
